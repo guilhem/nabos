@@ -38,6 +38,13 @@ let
       cp ${profile.system.build.initialRamdisk}/initrd ${dtdir}/initrd
       printf 'nabos_init=%s\nnabos_kernel_params=%s\n' \
         '${profile.system.build.toplevel}/init' '${lib.concatStringsSep " " profile.boot.kernelParams}' > ${dtdir}/init
+      ${lib.optionalString (name == "tagtagtag") ''
+        # A downgrade also restores the old FAT script, which applies sound at boot.
+        ln ${dtdir}/init ${dtdir}/initrd files/boot/
+        mkdir -p files/boot/{dtb,overlays}
+        cp "$dtbfile" files/boot/dtb/${dtb}
+        cp ${soundOverlay} files/boot/overlays/tagtagtag-sound.dtbo
+      ''}
     '';
   recovery = import ./recovery.nix { pkgs = system.pkgs; nativePkgs = pkgs; inherit kernel packages; };
   # Runtime references omit headers and native helpers needed on a fresh builder.

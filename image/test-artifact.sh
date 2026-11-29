@@ -52,7 +52,7 @@ sandbox=$(nix --extra-experimental-features 'nix-command flakes' build "$repo#ub
 (cd "$sandbox" && sha256sum --check --strict SHA256SUMS)
 export NABOS_UBOOT_SANDBOX="$sandbox" NABOS_IMAGE_TARGET="$target" \
   NABOS_IMAGE_BOOT="$work/boot" NABOS_IMAGE_ENV="$work/uboot.env" \
-  NABOS_IMAGE_DISK="$work/sdcard.img" NABOS_IMAGE_PROFILES="$work/profiles" \
+  NABOS_IMAGE_ROOTFS="$work/rootfs.ext4" NABOS_IMAGE_DISK="$work/sdcard.img" NABOS_IMAGE_PROFILES="$work/profiles" \
   NABOS_VENDOR_DTBS="$work/boot"
 (cd "$repo/services" && go test -count=1 ./tests/image)
 printf '%s\n' "$sandbox" > "$repo/build/nix-tmp/uboot-cache-root-$target"

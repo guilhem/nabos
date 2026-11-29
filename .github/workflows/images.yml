@@ -237,6 +237,8 @@ jobs:
         with:
           persist-credentials: false
       - run: mkdir -p "$TMPDIR"
+      - name: Fetch the v1.0.0 dispatcher and slot script for downgrade testing
+        run: git fetch --no-tags --depth=1 origin 5b64fec053999d9e61f5535bdc51389e80769171
       - name: Install privileged artifact runtime test dependencies
         run: |
           sudo apt-get update

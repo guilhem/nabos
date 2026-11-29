@@ -3,7 +3,8 @@
 // .#uboot-sandbox package (NABOS_UBOOT_SANDBOX), installed under bin/.
 // NABOS_SOURCES optionally supplies standalone sound/U-Boot sources.
 // Artifact tests supply NABOS_IMAGE_BOOT, NABOS_IMAGE_ENV, NABOS_IMAGE_TARGET,
-// NABOS_IMAGE_PROFILES and NABOS_VENDOR_DTBS; missing explicit inputs fail.
+// NABOS_IMAGE_PROFILES and NABOS_VENDOR_DTBS. The legacy layout check also
+// reads NABOS_IMAGE_ROOTFS, the extracted ext4 partition.
 package image
 
 import (

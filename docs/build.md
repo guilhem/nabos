@@ -18,8 +18,12 @@ migration. Private signing keys stay outside image derivations and artifacts.
 U-Boot's pinned, unmodified [RAUC bootmethod](https://docs.u-boot.org/en/v2026.07/develop/bootstd/rauc.html)
 selects partitions `2,2 3,3` on SD card 0. Each system filesystem includes its own
 `/boot/boot.scr` and kernel, plus an initrd, composed DTB and NixOS boot metadata
-for each profile. On a fresh image, the common FAT script starts the board
-picker directly from slot A. Once the user selects a board, U-Boot uses the
+for each profile. The TagTagTag init and initrd also have their original paths.
+The slot includes the base DTB and sound overlay expected by older FAT scripts,
+so a TagTagTag downgrade can still roll back to this slot.
+
+On a fresh image, the common FAT script starts the board picker directly from
+slot A. Once the user selects a board, U-Boot uses the
 persisted profile for recovery and dispatches through the native RAUC bootmethod.
 If control returns, it displays failure and reboots. There is no same-boot retry loop:
 a failing selected slot consumes attempts across reboots before the next slot is

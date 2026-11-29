@@ -139,6 +139,7 @@ func (f *bootFixture) slotTree(name, target string, brokenOverlay bool) string {
 		}
 		write(f.t, filepath.Join(dir, "init"), init)
 	}
+	dir := filepath.Join(tree, "boot")
 	if f.profileSlots[name] {
 		for _, profile := range []string{"unselected", "tagtagtag", "makerfaire2018"} {
 			dir := filepath.Join(tree, "boot/profiles", profile)
@@ -150,18 +151,22 @@ func (f *bootFixture) slotTree(name, target string, brokenOverlay bool) string {
 			}
 			copyFile(f.t, profileDTB, filepath.Join(dir, "dtb"))
 		}
+		for _, file := range []string{"init", "initrd"} {
+			if err := os.Link(filepath.Join(dir, "profiles/tagtagtag", file), filepath.Join(dir, file)); err != nil {
+				f.t.Fatal(err)
+			}
+		}
 	} else {
-		dir := filepath.Join(tree, "boot")
 		writeMetadata(dir, name)
-		os.MkdirAll(filepath.Join(dir, "dtb"), 0o755)
-		os.MkdirAll(filepath.Join(dir, "overlays"), 0o755)
-		copyFile(f.t, dtb, filepath.Join(dir, "dtb", dtbs[target]))
-		for overlay, path := range f.overlays {
-			copyFile(f.t, path, filepath.Join(dir, "overlays", overlay+".dtbo"))
-		}
-		if brokenOverlay {
-			write(f.t, filepath.Join(dir, "overlays/tagtagtag-sound.dtbo"), "garbage")
-		}
+	}
+	os.MkdirAll(filepath.Join(dir, "dtb"), 0o755)
+	os.MkdirAll(filepath.Join(dir, "overlays"), 0o755)
+	copyFile(f.t, dtb, filepath.Join(dir, "dtb", dtbs[target]))
+	for overlay, path := range f.overlays {
+		copyFile(f.t, path, filepath.Join(dir, "overlays", overlay+".dtbo"))
+	}
+	if brokenOverlay {
+		write(f.t, filepath.Join(dir, "overlays/tagtagtag-sound.dtbo"), "garbage")
 	}
 	for _, file := range f.corrupt[name] {
 		path := filepath.Join(tree, "boot", file)
@@ -598,6 +603,69 @@ func TestBootScript(t *testing.T) {
 			f.state("BOOT_A_LEFT=3", "BOOT_B_LEFT=0")
 		})
 	})
+}
+
+// Downgrading the other slot replaces the shared FAT dispatcher. Its rollback
+// must still be able to validate and hand off to the retained profile slot.
+func TestTagTagTagDowngrade(t *testing.T) {
+	const release = "5b64fec053999d9e61f5535bdc51389e80769171" // v1.0.0
+	bootTargets(t, func(t *testing.T, target string) {
+		f := newBootFixture(t)
+		if !actualImage() && execute(t, "", nil, "git", "-C", repo, "cat-file", "-e", release).code != 0 {
+			t.Skip("v1.0.0 history unavailable in this checkout")
+		}
+		script := func(name string) string {
+			return run(t, "", "git", "-C", repo, "show", release+":image/boot/"+name)
+		}
+		oldFAT := filepath.Join(f.tmp, "v1.0.0-boot.cmd")
+		write(t, oldFAT, script("boot.cmd"))
+		run(t, "", filepath.Join(sandbox, "bin/mkimage"), "-A", "arm", "-T", "script", "-C", "none",
+			"-d", oldFAT, filepath.Join(f.tmp, "boot.scr"))
+		f.profileSlots = map[string]bool{"a": true}
+		f.scripts = map[string]string{"b": script("slot.cmd")}
+		disk := f.disk(target, true, true, false)
+		lines, _ := f.boot(disk, "setenv NABOS_BOARD_PROFILE tagtagtag; setenv BOOT_ORDER 'B A'; setenv BOOT_B_LEFT 3;", true)
+		containsAll(t, strings.Fields(booting(t, lines, "B")), "init=/nix/store/fixture-b/init", "rauc.slot=B")
+		lines, output := f.boot(disk, "setenv NABOS_ROLLBACK_SLOT A; setenv nabos_recovery_action rollback;", true)
+		containsAll(t, lines, "nabos: rollback selected slot A", "nabos: overlay tagtagtag-sound applied")
+		containsAll(t, strings.Fields(booting(t, lines, "A")), "init=/nix/store/fixture-a-tagtagtag/init", "rauc.slot=A")
+		if !strings.Contains(output, "Started watchdog@7e100000") {
+			t.Fatal(output)
+		}
+		f.state("BOOT_ORDER=A B", "BOOT_A_LEFT=2")
+	})
+}
+
+func TestShippedLegacyTagTagTagFiles(t *testing.T) {
+	if !actualImage() {
+		t.Skip("requires the shipped rootfs")
+	}
+	target := os.Getenv("NABOS_IMAGE_TARGET")
+	root := os.Getenv("NABOS_IMAGE_ROOTFS")
+	if info, err := os.Stat(root); err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("NABOS_IMAGE_ROOTFS must name the extracted ext4 file: %q", root)
+	}
+	for _, name := range []string{"init", "initrd"} {
+		stat := func(dir string) string {
+			return run(t, "", "debugfs", "-R", "stat "+dir+"/"+name, root)
+		}
+		if original := stat("/boot"); !strings.HasPrefix(original, "Inode:") || original != stat("/boot/profiles/tagtagtag") {
+			t.Fatalf("legacy %s does not share the TagTagTag inode", name)
+		}
+	}
+	dir := t.TempDir()
+	dump := func(name string) string {
+		path := filepath.Join(dir, filepath.Base(name))
+		run(t, "", "debugfs", "-R", fmt.Sprintf("dump %s %q", name, path), root)
+		return path
+	}
+	base := dump("/boot/dtb/" + dtbs[target])
+	overlay := dump("/boot/overlays/tagtagtag-sound.dtbo")
+	merged := filepath.Join(dir, "merged.dtb")
+	run(t, "", "fdtoverlay", "-i", base, "-o", merged, overlay)
+	if read(t, merged) != read(t, filepath.Join(os.Getenv("NABOS_IMAGE_PROFILES"), "tagtagtag", "dtb")) {
+		t.Fatal("legacy sound overlay did not reproduce the shipped TagTagTag DTB")
+	}
 }
 
 func TestBoardProfileBoot(t *testing.T) {
