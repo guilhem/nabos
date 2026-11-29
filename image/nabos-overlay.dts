@@ -17,8 +17,8 @@
  * overlay claims PWM1 separately when this profile is merged.
  */
 
-/* Audio codec and userspace RFID/NFC readers share GPIO 2/3 on I2C bus 1. */
-&i2c1 { status = "okay"; };
+/* GPIO2 is SDA on TagTagTag and the head button on Maker Faire 2018. */
+&i2c1 { status = "@i2c1Status@"; };
 
 /* PL011 only carries the Bluetooth chip, which NabOS does not use. */
 &uart0 { status = "disabled"; };

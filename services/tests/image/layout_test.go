@@ -162,7 +162,7 @@ func TestAttemptsAndSlotsAgree(t *testing.T) {
 		}
 	}
 	env := ubootEnv(t)
-	if env["BOOT_ORDER"] != "A B" || env["BOOT_A_LEFT"] != "3" || env["BOOT_B_LEFT"] != "0" {
+	if env["BOOT_ORDER"] != "A B" || env["BOOT_A_LEFT"] != "3" || env["BOOT_B_LEFT"] != "0" || env["NABOS_BOARD_PROFILE"] != "unselected" {
 		t.Errorf("uboot.env %v", env)
 	}
 	for _, want := range []string{"nabos_root_a_part=2", "nabos_root_b_part=3", "nabos_boot_attempts=3"} {

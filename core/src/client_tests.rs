@@ -179,10 +179,11 @@ impl Harness {
             simulate: true,
             gpio_chip: "/unused".into(),
             button_gpio: 17,
+            ear_enable_gpio: None,
             led_sysfs: "/unused".into(),
             led_brightness: 200,
         };
-        let ears = hw::ears::Ears::open(true, &cfg.gpio_chip, tx.clone());
+        let ears = hw::ears::Ears::open(true, &cfg.gpio_chip, None, tx.clone());
         let hw = Arc::new(Hw::open(&cfg, tx, None, ears));
         let hardware = Hardware::new(hw);
         let h = hardware.clone();
@@ -708,10 +709,11 @@ async fn private_bus_hardware_does_not_replace_or_queue_for_existing_owner() {
         simulate: true,
         gpio_chip: "/unused".into(),
         button_gpio: 17,
+        ear_enable_gpio: None,
         led_sysfs: "/unused".into(),
         led_brightness: 200,
     };
-    let ears = hw::ears::Ears::open(true, &cfg.gpio_chip, tx.clone());
+    let ears = hw::ears::Ears::open(true, &cfg.gpio_chip, None, tx.clone());
     let hardware = Hardware::new(Arc::new(Hw::open(&cfg, tx, None, ears)));
     assert!(
         tokio::time::timeout(Duration::from_secs(2), run(device.clone(), hardware, rx))

@@ -8,6 +8,8 @@ reject() { echo "NabOS update rejected: $*" >&2; exit 10; }
 case ${RAUC_SYSTEM_COMPATIBLE:-}:${RAUC_MF_COMPATIBLE:-} in
     nabos-native-rauc-zero-armv6:nabos-native-rauc-zero-armv6|\
     nabos-native-rauc-zero2-arm64:nabos-native-rauc-zero2-arm64) ;;
+    nabos-native-rauc-zero-armv6-makerfaire2018:nabos-native-rauc-zero-armv6|\
+    nabos-native-rauc-zero2-arm64-makerfaire2018:nabos-native-rauc-zero2-arm64) ;;
     *) reject "wrong target" ;;
 esac
 
@@ -57,7 +59,28 @@ done
 [ -n "$running" ] || reject "missing running slot"
 transaction=$(mktemp /run/nabos-rollback.XXXXXX)
 trap 'rm -f "$transaction" "$transaction.errors"' EXIT
+environment=$(fw_printenv 2> "$transaction.errors") || reject "cannot read boot environment"
+[ ! -s "$transaction.errors" ] || reject "boot environment read reported an error"
+profile=
+profile_present=false
+while IFS= read -r line; do
+    case $line in
+        NABOS_BOARD_PROFILE=*) profile=${line#*=}; profile_present=true ;;
+    esac
+done <<EOF
+$environment
+EOF
 printf 'NABOS_ROLLBACK_SLOT %s\nnabos_recovery_action\n' "$running" > "$transaction"
+case $RAUC_SYSTEM_COMPATIBLE:$profile in
+    *-makerfaire2018:makerfaire2018|*-armv6:tagtagtag|*-arm64:tagtagtag) ;;
+    *-armv6:|*-arm64:)
+        # Old native images used the modern board without a profile variable.
+        "$profile_present" && reject "empty boot profile"
+        profile=tagtagtag
+        printf 'NABOS_BOARD_PROFILE %s\n' "$profile" >> "$transaction"
+        ;;
+    *) reject "boot profile does not match the running system" ;;
+esac
 fw_setenv -s "$transaction" 2> "$transaction.errors" || reject "cannot record running slot"
 # fw_setenv can report fsync errors while returning zero.
 if [ -s "$transaction.errors" ]; then
@@ -65,3 +88,4 @@ if [ -s "$transaction.errors" ]; then
     reject "running slot write reported an error"
 fi
 [ "$(fw_printenv -n NABOS_ROLLBACK_SLOT)" = "$running" ] || reject "running slot was not persisted"
+[ "$(fw_printenv -n NABOS_BOARD_PROFILE)" = "$profile" ] || reject "board profile was not persisted"

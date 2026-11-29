@@ -1,6 +1,11 @@
-// The dedicated device-core account may reboot/power off and
-// manual clock setting and runtime jobs for voice/NTP/SSH only.
+// The application starts fixed board selectors on a neutral boot. Device-core
+// owns power, clock and the runtime jobs for voice, NTP, SSH and manual updates.
 polkit.addRule(function (action, subject) {
+	if (subject.user === "nab-app" && action.id === "org.freedesktop.systemd1.manage-units" &&
+		action.lookup("verb") === "start" &&
+		["nabos-select-tagtagtag.service", "nabos-select-makerfaire2018.service"].indexOf(action.lookup("unit")) >= 0) {
+		return polkit.Result.YES;
+	}
 	if (subject.user !== "device-core") {
 		if (["nab-app", "nab-hardware", "nab-audio"].indexOf(subject.user) >= 0 &&
 			["org.freedesktop.login1.", "org.freedesktop.timedate1.", "org.freedesktop.systemd1."].some(function (prefix) {

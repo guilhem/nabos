@@ -107,14 +107,14 @@ elif name == 'debugfs' and not os.environ.get('FIXTURE_VALIDATION'):
         sys.stdout.write(pathlib.Path(args[-1]).parent.parent.joinpath('public-ca.pem').read_text())
 elif name == 'debugfs' and os.environ.get('FIXTURE_VALIDATION'):
     request = args[1]
-    if request == 'cat /boot/init':
+    if request.startswith('cat /boot/profiles/') and request.endswith('/init'):
         print('nabos_init=/nix/store/fixture/init')
     elif request == 'cat /boot/boot.scr':
         sys.stdout.write('x' * 72 + (repo / 'image/boot/slot.cmd').read_text())
-    elif request == 'stat /boot/initrd':
+    elif request.startswith('stat /boot/profiles/') and request.endswith('/dtb'):
         print('Size: 12')
-    elif request.startswith('dump /boot/initrd '):
-        pathlib.Path(request.removeprefix('dump /boot/initrd ')).write_bytes(b'initrd fixture')
+    elif request.startswith('dump /boot/profiles/'):
+        pathlib.Path(request.split(' ', 2)[2].strip(chr(34))).write_bytes(b'initrd fixture')
     elif request == 'cat /usr/share/nabos/ca.cert.pem':
         sys.stdout.write((repo / 'certificate.pem').read_text())
     else:

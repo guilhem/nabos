@@ -66,6 +66,8 @@ type bootFixture struct {
 	t               *testing.T
 	tmp             string
 	overlays        map[string]string
+	profileSlots    map[string]bool // nil exercises a migrated TagTagTag installation with legacy slots.
+	extraBootEnv    string
 	scripts         map[string]string // Optional slot script overrides (compiled as legacy images).
 	corrupt         map[string][]string
 	kernel          []byte
@@ -92,8 +94,7 @@ func (f *bootFixture) slotTree(name, target string, brokenOverlay bool) string {
 	os.RemoveAll(tree)
 	os.MkdirAll(filepath.Join(tree, "usr/share/nabos"), 0o755)
 	write(f.t, filepath.Join(tree, "usr/share/nabos/ca.cert.pem"), "public image authority\n")
-	os.MkdirAll(filepath.Join(tree, "boot/dtb"), 0o755)
-	os.MkdirAll(filepath.Join(tree, "boot/overlays"), 0o755)
+	os.MkdirAll(filepath.Join(tree, "boot"), 0o755)
 	kernel := make([]byte, 4096)
 	if target == "zero-armv6" {
 		binary.LittleEndian.PutUint32(kernel[0x24:], 0x016f2818)
@@ -123,11 +124,6 @@ func (f *bootFixture) slotTree(name, target string, brokenOverlay bool) string {
 			f.t.Fatal(err)
 		}
 	}
-	write(f.t, filepath.Join(tree, "boot/initrd"), strings.Repeat("not a real initrd", 64))
-	write(f.t, filepath.Join(tree, "boot/init"), "nabos_init=/nix/store/fixture-"+name+"/init\nnabos_kernel_params=ro rootwait rootfstype=ext4 fsck.mode=skip watchdog.open_timeout=300 panic=10 slot_fixture="+name+"\n")
-	if init, override := f.initContents[name]; override {
-		write(f.t, filepath.Join(tree, "boot/init"), init)
-	}
 	dtb := filepath.Join(vendorDTBs, dtbs[target])
 	if _, err := os.Stat(dtb); err != nil {
 		if actualImage() || os.Getenv("NABOS_VENDOR_DTBS") != "" {
@@ -135,12 +131,42 @@ func (f *bootFixture) slotTree(name, target string, brokenOverlay bool) string {
 		}
 		dtb = filepath.Join(f.tmp, "base.dtb")
 	}
-	copyFile(f.t, dtb, filepath.Join(tree, "boot/dtb", dtbs[target]))
+	writeMetadata := func(dir, id string) {
+		write(f.t, filepath.Join(dir, "initrd"), strings.Repeat("not a real initrd "+id, 64))
+		init := "nabos_init=/nix/store/fixture-" + id + "/init\nnabos_kernel_params=ro rootwait rootfstype=ext4 fsck.mode=skip watchdog.open_timeout=300 panic=10 slot_fixture=" + name + "\n"
+		if override, ok := f.initContents[name]; ok {
+			init = override
+		}
+		write(f.t, filepath.Join(dir, "init"), init)
+	}
+	dir := filepath.Join(tree, "boot")
+	if f.profileSlots[name] {
+		for _, profile := range []string{"unselected", "tagtagtag", "makerfaire2018"} {
+			dir := filepath.Join(tree, "boot/profiles", profile)
+			os.MkdirAll(dir, 0o755)
+			writeMetadata(dir, name+"-"+profile)
+			profileDTB := dtb
+			if profiles := os.Getenv("NABOS_IMAGE_PROFILES"); profiles != "" {
+				profileDTB = filepath.Join(profiles, profile, "dtb")
+			}
+			copyFile(f.t, profileDTB, filepath.Join(dir, "dtb"))
+		}
+		for _, file := range []string{"init", "initrd"} {
+			if err := os.Link(filepath.Join(dir, "profiles/tagtagtag", file), filepath.Join(dir, file)); err != nil {
+				f.t.Fatal(err)
+			}
+		}
+	} else {
+		writeMetadata(dir, name)
+	}
+	os.MkdirAll(filepath.Join(dir, "dtb"), 0o755)
+	os.MkdirAll(filepath.Join(dir, "overlays"), 0o755)
+	copyFile(f.t, dtb, filepath.Join(dir, "dtb", dtbs[target]))
 	for overlay, path := range f.overlays {
-		copyFile(f.t, path, filepath.Join(tree, "boot/overlays", overlay+".dtbo"))
+		copyFile(f.t, path, filepath.Join(dir, "overlays", overlay+".dtbo"))
 	}
 	if brokenOverlay {
-		write(f.t, filepath.Join(tree, "boot/overlays/tagtagtag-sound.dtbo"), "garbage")
+		write(f.t, filepath.Join(dir, "overlays/tagtagtag-sound.dtbo"), "garbage")
 	}
 	for _, file := range f.corrupt[name] {
 		path := filepath.Join(tree, "boot", file)
@@ -173,7 +199,7 @@ func (f *bootFixture) disk(target string, slotA, slotB, brokenOverlay bool) stri
 	if boot := os.Getenv("NABOS_IMAGE_BOOT"); boot != "" && target == os.Getenv("NABOS_IMAGE_TARGET") {
 		env = read(t, filepath.Join(boot, "boot.env"))
 	}
-	write(t, filepath.Join(boot, "boot.env"), env)
+	write(t, filepath.Join(boot, "boot.env"), env+f.extraBootEnv)
 	if f.recovery {
 		os.Mkdir(filepath.Join(boot, "recovery"), 0755)
 		write(t, filepath.Join(boot, "recovery/kernel"), "broken recovery kernel")
@@ -268,7 +294,11 @@ func (f *bootFixture) boot(disk, envChanges string, watchdog bool) ([]string, st
 	if disk != filepath.Join(f.tmp, "disk.img") {
 		f.t.Fatal("control DT must name the fixture card")
 	}
-	commands := "nabos_env_test prepare; setenv board_revision 0x9000C1; " + envChanges
+	commands := "nabos_env_test prepare; setenv board_revision 0x9000C1; "
+	if f.profileSlots == nil {
+		commands += "setenv NABOS_BOARD_PROFILE tagtagtag; "
+	}
+	commands += envChanges
 	if f.failEnv {
 		commands += " nabos_env_test fail;"
 	}
@@ -346,10 +376,6 @@ func newBootFixture(t *testing.T) *bootFixture {
 	run(t, controlDTS, dtc, "-I", "dts", "-O", "dtb", "-o", filepath.Join(f.tmp, "control.dtb"), "-")
 	run(t, strings.ReplaceAll(controlDTS, `    watchdog@7e100000 { compatible = "sandbox,wdt"; };`, ""), dtc, "-I", "dts", "-O", "dtb", "-o", filepath.Join(f.tmp, "no-watchdog.dtb"), "-")
 	for name, repo := range map[string]string{"tagtagtag-sound": "sound"} {
-		if overlays := os.Getenv("NABOS_IMAGE_OVERLAYS"); overlays != "" {
-			f.overlays[name] = filepath.Join(overlays, name+".dtbo")
-			continue
-		}
 		var dts string
 		if real := find(filepath.Join(sources, repo), name+"-overlay.dts"); len(real) > 0 {
 			// Compile pinned overlays only for standalone source tests.
@@ -413,7 +439,7 @@ func lower(lines []string) []string {
 
 func (f *bootFixture) state(want ...string) {
 	f.t.Helper()
-	_, output := f.sandbox("printenv BOOT_ORDER BOOT_A_LEFT BOOT_B_LEFT NABOS_RESET_SLOT nabos_recovery_action", true)
+	_, output := f.sandbox("printenv BOOT_ORDER BOOT_A_LEFT BOOT_B_LEFT NABOS_BOARD_PROFILE NABOS_RESET_SLOT nabos_recovery_action", true)
 	for _, value := range want {
 		if !strings.Contains(output, value+"\n") {
 			f.t.Errorf("missing durable %s:\n%s", value, output)
@@ -579,6 +605,169 @@ func TestBootScript(t *testing.T) {
 	})
 }
 
+// Downgrading the other slot replaces the shared FAT dispatcher. Its rollback
+// must still be able to validate and hand off to the retained profile slot.
+func TestTagTagTagDowngrade(t *testing.T) {
+	const release = "5b64fec053999d9e61f5535bdc51389e80769171" // v1.0.0
+	bootTargets(t, func(t *testing.T, target string) {
+		f := newBootFixture(t)
+		if !actualImage() && execute(t, "", nil, "git", "-C", repo, "cat-file", "-e", release).code != 0 {
+			t.Skip("v1.0.0 history unavailable in this checkout")
+		}
+		script := func(name string) string {
+			return run(t, "", "git", "-C", repo, "show", release+":image/boot/"+name)
+		}
+		oldFAT := filepath.Join(f.tmp, "v1.0.0-boot.cmd")
+		write(t, oldFAT, script("boot.cmd"))
+		run(t, "", filepath.Join(sandbox, "bin/mkimage"), "-A", "arm", "-T", "script", "-C", "none",
+			"-d", oldFAT, filepath.Join(f.tmp, "boot.scr"))
+		f.profileSlots = map[string]bool{"a": true}
+		f.scripts = map[string]string{"b": script("slot.cmd")}
+		disk := f.disk(target, true, true, false)
+		lines, _ := f.boot(disk, "setenv NABOS_BOARD_PROFILE tagtagtag; setenv BOOT_ORDER 'B A'; setenv BOOT_B_LEFT 3;", true)
+		containsAll(t, strings.Fields(booting(t, lines, "B")), "init=/nix/store/fixture-b/init", "rauc.slot=B")
+		lines, output := f.boot(disk, "setenv NABOS_ROLLBACK_SLOT A; setenv nabos_recovery_action rollback;", true)
+		containsAll(t, lines, "nabos: rollback selected slot A", "nabos: overlay tagtagtag-sound applied")
+		containsAll(t, strings.Fields(booting(t, lines, "A")), "init=/nix/store/fixture-a-tagtagtag/init", "rauc.slot=A")
+		if !strings.Contains(output, "Started watchdog@7e100000") {
+			t.Fatal(output)
+		}
+		f.state("BOOT_ORDER=A B", "BOOT_A_LEFT=2")
+	})
+}
+
+func TestShippedLegacyTagTagTagFiles(t *testing.T) {
+	if !actualImage() {
+		t.Skip("requires the shipped rootfs")
+	}
+	target := os.Getenv("NABOS_IMAGE_TARGET")
+	root := os.Getenv("NABOS_IMAGE_ROOTFS")
+	if info, err := os.Stat(root); err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("NABOS_IMAGE_ROOTFS must name the extracted ext4 file: %q", root)
+	}
+	for _, name := range []string{"init", "initrd"} {
+		stat := func(dir string) string {
+			return run(t, "", "debugfs", "-R", "stat "+dir+"/"+name, root)
+		}
+		if original := stat("/boot"); !strings.HasPrefix(original, "Inode:") || original != stat("/boot/profiles/tagtagtag") {
+			t.Fatalf("legacy %s does not share the TagTagTag inode", name)
+		}
+	}
+	dir := t.TempDir()
+	dump := func(name string) string {
+		path := filepath.Join(dir, filepath.Base(name))
+		run(t, "", "debugfs", "-R", fmt.Sprintf("dump %s %q", name, path), root)
+		return path
+	}
+	base := dump("/boot/dtb/" + dtbs[target])
+	overlay := dump("/boot/overlays/tagtagtag-sound.dtbo")
+	merged := filepath.Join(dir, "merged.dtb")
+	run(t, "", "fdtoverlay", "-i", base, "-o", merged, overlay)
+	if read(t, merged) != read(t, filepath.Join(os.Getenv("NABOS_IMAGE_PROFILES"), "tagtagtag", "dtb")) {
+		t.Fatal("legacy sound overlay did not reproduce the shipped TagTagTag DTB")
+	}
+}
+
+func TestBoardProfileBoot(t *testing.T) {
+	bootTargets(t, func(t *testing.T, target string) {
+		t.Run("factory boot never consumes a trial", func(t *testing.T) {
+			f := newBootFixture(t)
+			f.profileSlots = map[string]bool{"a": true}
+			f.extraBootEnv = "NABOS_BOARD_PROFILE=tagtagtag\n"
+			disk := f.disk(target, true, false, false)
+			for attempt := 0; attempt < 4; attempt++ {
+				lines, output := f.boot(disk, "setenv nabos_recovery_action reset; setenv raucargs rauc.slot=B;", true)
+				line := booting(t, lines, "A")
+				containsAll(t, strings.Fields(line), "root=/dev/mmcblk0p2", "init=/nix/store/fixture-a-unselected/init", "ro")
+				for _, forbidden := range []string{"rauc.slot=", "INFO: Booting slot", "LED shutdown", "independent recovery", "Saving Environment"} {
+					if strings.Contains(output, forbidden) {
+						t.Fatalf("factory boot used %q:\n%s", forbidden, output)
+					}
+				}
+				if !strings.Contains(output, "Started watchdog@7e100000") {
+					t.Fatalf("missing watchdog:\n%s", output)
+				}
+				f.state("BOOT_A_LEFT=3", "BOOT_B_LEFT=0", "NABOS_BOARD_PROFILE=unselected")
+			}
+		})
+		t.Run("factory validates the neutral slot before running its script", func(t *testing.T) {
+			f := newBootFixture(t)
+			f.profileSlots = map[string]bool{"a": true}
+			f.missing = map[string][]string{"a": {"profiles/unselected/initrd"}}
+			f.scripts = map[string]string{"a": "echo nabos: unchecked provisioning script\n"}
+			_, output := f.boot(f.disk(target, true, true, false), "", true)
+			noBoot(t, output, "A", "B")
+			if strings.Contains(output, "unchecked provisioning script") {
+				t.Fatal(output)
+			}
+			f.state("BOOT_A_LEFT=3", "BOOT_B_LEFT=0")
+		})
+		for _, profile := range []string{"makerfaire2018", "tagtagtag"} {
+			t.Run("selected/"+profile, func(t *testing.T) {
+				f := newBootFixture(t)
+				f.profileSlots = map[string]bool{"a": true}
+				disk := f.disk(target, true, true, false)
+				env := "setenv NABOS_BOARD_PROFILE " + profile + ";"
+				lines, output := f.boot(disk, env, true)
+				containsAll(t, strings.Fields(booting(t, lines, "A")), "rauc.slot=A", "init=/nix/store/fixture-a-"+profile+"/init")
+				if strings.Contains(output, "overlay tagtagtag-sound") || strings.Contains(output, "overlay failed") {
+					t.Fatal("profile DTB received a legacy overlay", output)
+				}
+				f.state("BOOT_A_LEFT=2", "NABOS_BOARD_PROFILE="+profile)
+				lines, _ = f.boot(disk, "setenv NABOS_ROLLBACK_SLOT B; setenv nabos_recovery_action rollback;", true)
+				if profile == "makerfaire2018" {
+					containsAll(t, lines, "nabos: rollback cancelled, no different loadable recorded slot")
+					booting(t, lines, "A")
+				} else {
+					containsAll(t, lines, "nabos: rollback selected slot B", "nabos: overlay tagtagtag-sound applied")
+					booting(t, lines, "B")
+				}
+			})
+		}
+		t.Run("Maker Faire rejects a legacy slot during native boot", func(t *testing.T) {
+			f := newBootFixture(t)
+			f.profileSlots = map[string]bool{"a": true}
+			env := "setenv NABOS_BOARD_PROFILE makerfaire2018; setenv BOOT_ORDER 'B A'; setenv BOOT_B_LEFT 1;"
+			disk := f.disk(target, true, true, false)
+			_, output := f.boot(disk, env, true)
+			noBoot(t, output, "A", "B")
+			f.state("BOOT_B_LEFT=0", "NABOS_BOARD_PROFILE=makerfaire2018")
+			lines, _ := f.boot(disk, "", true)
+			containsAll(t, strings.Fields(booting(t, lines, "A")), "init=/nix/store/fixture-a-makerfaire2018/init")
+		})
+		t.Run("Maker Faire reset boots independent recovery", func(t *testing.T) {
+			f := newBootFixture(t)
+			f.profileSlots = map[string]bool{}
+			f.recovery = true
+			lines, output := f.boot(f.disk(target, false, false, false), "setenv NABOS_BOARD_PROFILE makerfaire2018; setenv nabos_recovery_action reset;", true)
+			containsAll(t, lines, "nabos: starting independent recovery for slot A")
+			noBoot(t, output, "A", "B")
+			f.state("NABOS_RESET_SLOT=A", "NABOS_BOARD_PROFILE=makerfaire2018", "BOOT_A_LEFT=3")
+		})
+		t.Run("missing profile files cannot use another profile", func(t *testing.T) {
+			f := newBootFixture(t)
+			f.profileSlots = map[string]bool{"a": true}
+			f.missing = map[string][]string{"a": {"profiles/makerfaire2018/dtb"}}
+			_, output := f.boot(f.disk(target, true, false, false), "setenv NABOS_BOARD_PROFILE makerfaire2018;", true)
+			noBoot(t, output, "A", "B")
+			f.state("BOOT_A_LEFT=2")
+		})
+		for _, profile := range []string{"", "invalid"} {
+			t.Run("rejects missing or invalid/"+profile, func(t *testing.T) {
+				f := newBootFixture(t)
+				f.profileSlots = map[string]bool{"a": true}
+				lines, output := f.boot(f.disk(target, true, true, false), "setenv NABOS_BOARD_PROFILE "+profile+"; setenv NABOS_RESET_SLOT A;", true)
+				containsAll(t, lines, "nabos: invalid board profile, boot blocked")
+				noBoot(t, output, "A", "B")
+				if strings.Contains(output, "independent recovery") {
+					t.Fatal(output)
+				}
+				f.state("BOOT_A_LEFT=3", "BOOT_B_LEFT=0")
+			})
+		}
+	})
+}
+
 func TestPhysicalRecoveryBootScript(t *testing.T) {
 	bootTargets(t, func(t *testing.T, target string) {
 		for _, preferred := range []string{"A", "B"} {
@@ -684,8 +873,8 @@ func TestPhysicalRecoveryBootScript(t *testing.T) {
 func TestSelectedSlotBootContract(t *testing.T) {
 	script := read(t, filepath.Join(bootDir, "boot.cmd"))
 	slot := read(t, filepath.Join(bootDir, "slot.cmd"))
-	for _, file := range []string{"boot.scr", "init", "initrd", "kernel", "dtb/${nabos_dtb}"} {
-		if !strings.Contains(script, "${devnum}:${nabos_part} ") || !strings.Contains(script, "/boot/"+file) {
+	for _, file := range []string{"/boot/boot.scr", "${nabos_dir}/init", "${nabos_dir}/initrd", "/boot/kernel", "/boot/dtb/${nabos_dtb}", "/boot/profiles/${NABOS_BOARD_PROFILE}"} {
+		if !strings.Contains(script, "${devnum}:${nabos_part} ") || !strings.Contains(script, file) {
 			t.Errorf("missing shared selected-slot load for %s", file)
 		}
 	}

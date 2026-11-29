@@ -9,7 +9,7 @@
 +	bool "NabOS physical recovery and LED feedback"
 +	depends on ARCH_BCM283X || SANDBOX
 +	help
-+	  GPIO17 boot gesture and five GPIO13 WS2812 LEDs on NabOS Pi boards.
++	  Board-specific button boot gesture and five GPIO13 WS2812 LEDs on NabOS Pi boards.
 +	  Sandbox provides shared native gesture/encoding tests only.
  
  config HUSH_PARSER

@@ -64,8 +64,8 @@ for entry in stdin:0 stdout:1 stderr:2; do
   ln -s "/proc/self/fd/${entry#*:}" "$root/dev/${entry%:*}"
 done
 ip link set lo up
-init=$(sed -n 's/^nabos_init=//p' "$root/boot/init")
-[[ $init =~ ^/nix/store/[a-z0-9]{32}-[^/]+/init$ ]] || { echo 'Invalid shipped /boot/init' >&2; exit 1; }
+init=$(sed -n 's/^nabos_init=//p' "$root/boot/profiles/tagtagtag/init")
+[[ $init =~ ^/nix/store/[a-z0-9]{32}-[^/]+/init$ ]] || { echo 'Invalid shipped TagTagTag init' >&2; exit 1; }
 system=${init%/init}
 # Read bootspec from the image BEFORE adding host tools to the store.
 readarray -t etc_paths < <(python3 - "$root$system/boot.json" <<'PY'

@@ -1,6 +1,8 @@
-{ pkgs, ... }:
+{ config, lib, pkgs, ... }:
 let
   rootfs = ../image/rootfs;
+  profileName = config.nabos.boardProfile or "tagtagtag";
+  profile = (import ./board-profiles.nix).${profileName};
 in
 {
   users.users.nab-audio = {
@@ -11,15 +13,16 @@ in
     group = "nab-audio";
     extraGroups = [ "audio" ];
     hashedPassword = "!";
-    linger = true;
+    linger = profile.audio != null;
   };
   users.groups.nab-audio.gid = 1004;
-  services.pipewire = {
+  services.pipewire = lib.mkIf (profile.audio != null) {
     enable = true; alsa.enable = true; pulse.enable = true;
     configPackages = [ (pkgs.writeTextDir "share/pipewire/pipewire.conf.d/30-nabos-audio.conf"
       (builtins.readFile (rootfs + "/etc/pipewire/pipewire.conf.d/30-nabos-audio.conf"))) ];
     wireplumber.configPackages = [ (pkgs.writeTextDir "share/wireplumber/wireplumber.conf.d/51-nabos-audio.conf"
-      (builtins.readFile (rootfs + "/etc/wireplumber/wireplumber.conf.d/51-nabos-audio.conf"))) ];
+      (builtins.replaceStrings [ ''"tagtagtag-sound"'' ] [ ''"${profile.audio}"'' ]
+        (builtins.readFile (rootfs + "/etc/wireplumber/wireplumber.conf.d/51-nabos-audio.conf")))) ];
   };
   systemd.user.services.pipewire = { wantedBy = [ "default.target" ]; unitConfig.ConditionUser = [ "" "nab-audio" ]; };
   systemd.user.services.pipewire-pulse = { wantedBy = [ "default.target" ]; unitConfig.ConditionUser = [ "" "nab-audio" ]; };

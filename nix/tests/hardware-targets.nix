@@ -45,7 +45,9 @@ let
     let
       image = mkImage { buildSystem = "x86_64-linux"; inherit target; version = "hardware-test"; };
       inherit (image) packages;
-      inherit (image.system) config;
+      initial = image.system.config;
+      config = initial.specialisation.tagtagtag.configuration;
+      makerFaire = initial.specialisation.makerfaire2018.configuration;
       platform = image.system.pkgs.stdenv.hostPlatform;
       kernel = config.boot.kernelPackages.kernel;
       settings = kernel.configfile.moduleStructuredConfig.settings;
@@ -90,6 +92,29 @@ let
             && lib.hasInfix "libgcc\\.a|libc\\.a" packages.uboot.postBuild)));
     assert check "Go ARM level changed" (packages.nabos.GOARM == expected.goarm);
     assert check "RAUC compatibility changed" (config.services.rauc.settings.system.compatible == expected.compatible);
+    assert check "initial setup must run without board drivers and RAUC"
+      (initial.nabos.boardProfile == "unselected"
+        && initial.systemd.services.nabos.environment.NABOS_BOARD_PROFILE == "unselected"
+        && !(initial.systemd.services ? nab-hardware) && !(initial.systemd.services ? nabos-health)
+        && !initial.services.rauc.enable && !initial.services.pipewire.enable
+        && !lib.elem initial.services.rauc.package initial.environment.systemPackages
+        && initial.systemd.services.device-core.environment.DEVICE_CORE_MAINTENANCE_USERS == ""
+        && initial.systemd.services.device-core.environment.DEVICE_CORE_UPDATE_PREPARE_UNIT == ""
+        && initial.systemd.services ? nabos-select-tagtagtag
+        && initial.systemd.services ? nabos-select-makerfaire2018);
+    assert check "selected profiles must share a kernel and enable only their own hardware"
+      (initial.boot.kernelPackages.kernel == kernel && makerFaire.boot.kernelPackages.kernel == kernel
+        && config.systemd.services.nab-hardware.environment.NABOS_BUTTON_GPIO == "17"
+        && makerFaire.systemd.services.nab-hardware.environment.NABOS_BUTTON_GPIO == "2"
+        && makerFaire.systemd.services.nab-hardware.environment.NABOS_EAR_ENABLE_GPIO_LEFT == "6"
+        && makerFaire.systemd.services.nab-hardware.environment.NABOS_EAR_ENABLE_GPIO_RIGHT == "5"
+        && !lib.elem "i2c-dev" makerFaire.boot.kernelModules
+        && !(makerFaire.systemd.services ? linux-voice-assistant)
+        && !(makerFaire.systemd.services ? tagtagtag-mixerd)
+        && !(makerFaire.systemd.services ? nabos-select-makerfaire2018)
+        && makerFaire.services.pipewire.enable
+        && makerFaire.systemd.services.nabos-health.environment.NABOS_AUDIO_CAPTURE == "0"
+        && makerFaire.services.rauc.settings.system.compatible == expected.compatible + "-makerfaire2018");
     assert check "LVA package, service, firewall and release signaling disagree"
       ((packages.lva != null) == expected.voice
         && (config.systemd.services ? linux-voice-assistant) == expected.voice

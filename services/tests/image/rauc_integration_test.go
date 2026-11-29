@@ -197,6 +197,8 @@ install-same=false
 	untrusted := raBundle(t, dir, "untrusted", "nabos-native-rauc-zero2-arm64", rootB, bootB, badKey, badCert, hook)
 	legacyBundle := raBundle(t, dir, "legacy", "nabos-zero2-arm64", rootA, bootA, key, cert, "")
 	oldHookBundle := raBundle(t, dir, "old-hook", "nabos-nixos-zero2-arm64", rootA, bootA, key, cert, hook)
+	modernOnlyBundle := raBundle(t, dir, "tagtagtag-only", "nabos-native-rauc-zero2-arm64", rootA, bootA, key, cert,
+		"#!/bin/sh\n[ \"$RAUC_SYSTEM_COMPATIBLE\" = \"$RAUC_MF_COMPATIBLE\" ] || exit 10\n")
 	unsigned := filepath.Join(dir, "unsigned.raucb")
 	run(t, "", "mksquashfs", filepath.Join(dir, "bundle-b"), unsigned, "-noappend", "-comp", "zstd", "-processors", "2")
 
@@ -251,6 +253,13 @@ install-same=false
 			t.Fatalf("running slot history: exit %d, %q, want %s", r.code, r.stdout+r.stderr, slot)
 		}
 	}
+	assertProfile := func(profile string) {
+		t.Helper()
+		r := execute(t, "", nil, filepath.Join(bin, "fw_printenv"), "-n", "NABOS_BOARD_PROFILE")
+		if r.code != 0 || strings.TrimSpace(r.stdout) != profile {
+			t.Fatalf("board profile: exit %d, %q, want %s", r.code, r.stdout+r.stderr, profile)
+		}
+	}
 	_, parts := genimagePartitions(t)
 	boot0 := int64(sizes(t, parts["boot"]["offset"]))
 	boot1 := int64(sizes(t, parts["boot-redund"]["offset"]))
@@ -269,6 +278,8 @@ install-same=false
 		t.Fatal("genimage did not prefill both boot copies")
 	}
 	assertEnv("A B", "A")
+	// A released TagTagTag image predates explicit board selection.
+	run(t, "", filepath.Join(bin, "fw_setenv"), "NABOS_BOARD_PROFILE")
 	stopA := startService("A")
 	install(bundleB, true)
 	raOrder(t, read(t, serviceLog), "rootfs.1", "bootloader.0")
@@ -283,6 +294,7 @@ install-same=false
 	}
 	assertEnv("B A", "B")
 	assertHistory("A")
+	assertProfile("tagtagtag")
 	stopA()
 	write(t, conf, config)
 	stopB := startService("B")
@@ -341,6 +353,24 @@ install-same=false
 		t.Fatalf("sync failure did not propagate through RAUC post-install: %s%s\n%s", r.stdout, r.stderr, read(t, serviceLog))
 	}
 	t.Log("Post-install sync failure propagated by RAUC")
+	assertData()
+	stopA()
+
+	// Verify the prototype's system identity with the same architecture bundle.
+	if err := os.Remove(failSync); err != nil {
+		t.Fatal(err)
+	}
+	run(t, "", filepath.Join(bin, "fw_setenv"), "NABOS_BOARD_PROFILE", "makerfaire2018")
+	write(t, conf, strings.ReplaceAll(config, "compatible=nabos-native-rauc-zero2-arm64", "compatible=nabos-native-rauc-zero2-arm64-makerfaire2018"))
+	stopA = startService("A")
+	before = raRangeHash(t, disk, 0, dataOff)
+	install(modernOnlyBundle, false)
+	if after := raRangeHash(t, disk, 0, dataOff); after != before {
+		t.Fatal("TagTagTag-only signed bundle changed the prototype disk")
+	}
+	install(bundleB, true)
+	assertProfile("makerfaire2018")
+	assertHistory("A")
 	assertData()
 	stopA()
 }

@@ -9,6 +9,7 @@ let
     BOOT_A_LEFT=0
     BOOT_B_LEFT=1
     NABOS_RESET_SLOT=A
+    NABOS_BOARD_PROFILE=makerfaire2018
   '';
   certificate = pkgs.runCommand "recovery-image-certificate.pem" { nativeBuildInputs = [ pkgs.openssl ]; } ''
     openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=NabOS recovery fixture/' \
@@ -123,6 +124,7 @@ in pkgs.testers.runNixOSTest {
     machine.succeed("test $(fw_printenv -c /run/fw_env.config -n BOOT_A_LEFT) = 3")
     machine.succeed("test \"$(fw_printenv -c /run/fw_env.config -n BOOT_ORDER)\" = 'A B'")
     machine.fail("fw_printenv -c /run/fw_env.config NABOS_RESET_SLOT")
+    machine.succeed("test $(fw_printenv -c /run/fw_env.config -n NABOS_BOARD_PROFILE) = makerfaire2018")
     machine.succeed("mount /dev/mmcblk0p4 /run/data; test $(find /run/data -mindepth 1 -maxdepth 1 | wc -l) = 1; test -d /run/data/lost+found; umount /run/data")
     # A cut during formatting leaves authorization; an unreadable p4 can retry.
     machine.succeed("fw_setenv -c /run/fw_env.config NABOS_RESET_SLOT B; dd if=/dev/zero of=/dev/mmcblk0p4 bs=1M count=1 status=none")
@@ -132,5 +134,6 @@ in pkgs.testers.runNixOSTest {
     machine.succeed("test $(fw_printenv -c /run/fw_env.config -n BOOT_B_LEFT) = 3")
     machine.succeed("test \"$(fw_printenv -c /run/fw_env.config -n BOOT_ORDER)\" = 'B A'")
     machine.fail("fw_printenv -c /run/fw_env.config NABOS_RESET_SLOT")
+    machine.succeed("test $(fw_printenv -c /run/fw_env.config -n NABOS_BOARD_PROFILE) = makerfaire2018")
   '';
 }

@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/godbus/dbus/v5"
+	"github.com/guilhem/nabos/services/internal/device"
 	"github.com/guilhem/nabos/services/internal/network"
 	"github.com/guilhem/nabos/services/internal/web"
 )
@@ -219,6 +221,102 @@ func freshDown(t *testing.T, a *App) uint64 {
 	edge := a.auth.MonoNow()
 	physicalButton(t, a, "down", edge)
 	return edge
+}
+
+type boardRebooter struct {
+	calls atomic.Int32
+	fail  atomic.Bool
+}
+
+func (b *boardRebooter) Reboot() *dbus.Error {
+	b.calls.Add(1)
+	if b.fail.Load() {
+		return dbus.MakeFailedError(context.Canceled)
+	}
+	return nil
+}
+
+func TestSelectBoardOnFreshHotspot(t *testing.T) {
+	core := wifiTestBus(t)
+	a := testApp(t)
+	a.env.BoardProfile = "unselected"
+	h := a.routes()
+	reboot := &boardRebooter{}
+	if err := core.system.Conn.Export(reboot, device.Path("System"), device.Interface("System")); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	calls := filepath.Join(dir, "calls")
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	t.Setenv("SELECT_CALLS", calls)
+	if err := os.WriteFile(filepath.Join(dir, "systemctl"), []byte("#!/bin/sh\necho \"$*\" >> \"$SELECT_CALLS\"\nexit \"${SELECT_EXIT:-0}\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const origin = "http://10.41.0.1"
+	const path = "/wifi/board"
+	form := url.Values{"profile": {"makerfaire2018"}}
+	request := func(method, path string, f url.Values) *httptest.ResponseRecorder {
+		return wifiRequest(h, method, path, f, nil, hotspotAddress, origin, false)
+	}
+	if w := request("GET", "/wifi", nil); w.Code != 200 || !strings.Contains(w.Body.String(), "Prototype Maker Faire 2018") || !strings.Contains(w.Body.String(), "TagTagTag 2019 / 2021") || strings.Contains(w.Body.String(), "/wifi/connect") {
+		t.Fatal("initial board picker", w.Code, w.Body.String())
+	}
+	if w := request("POST", "/wifi/reserve", nil); w.Code != http.StatusNotFound {
+		t.Fatal("Wi-Fi enabled before board selection", w.Code)
+	}
+	if w := request("POST", "/setup", nil); w.Header().Get("Location") != "/wifi" {
+		t.Fatal("admin setup enabled before board selection", w.Code)
+	}
+	for _, tc := range [][2]string{{"192.0.2.1", origin}, {hotspotAddress, "http://other.local"}, {hotspotAddress, ""}} {
+		if w := wifiRequest(h, "POST", path, form, nil, tc[0], tc[1], false); w.Code != http.StatusForbidden {
+			t.Fatalf("allowed request from %v: %d", tc, w.Code)
+		}
+	}
+	core.mu.Lock()
+	core.status.Mode = "client"
+	core.mu.Unlock()
+	if w := request("POST", path, form); w.Code != http.StatusForbidden {
+		t.Fatal("selected on client network", w.Code)
+	}
+	core.mu.Lock()
+	core.status.Mode = "hotspot"
+	core.mu.Unlock()
+	if w := request("POST", path, url.Values{"profile": {"unselected"}}); w.Code != http.StatusBadRequest {
+		t.Fatal("selected invalid board", w.Code)
+	}
+	if _, err := os.Stat(calls); !os.IsNotExist(err) || reboot.calls.Load() != 0 {
+		t.Fatal("rejected request reached systemd or reboot")
+	}
+	t.Setenv("SELECT_EXIT", "1")
+	if w := request("POST", path, form); w.Code != http.StatusSeeOther || reboot.calls.Load() != 0 {
+		t.Fatal("failed persistence rebooted", w.Code)
+	}
+	t.Setenv("SELECT_EXIT", "0")
+	reboot.fail.Store(true)
+	if w := request("POST", path, form); w.Code != http.StatusSeeOther || !strings.Contains(w.Header().Get("Location"), "err=") {
+		t.Fatal("reboot failure missing retry", w.Code)
+	}
+	reboot.fail.Store(false)
+	for _, profile := range []string{"makerfaire2018", "tagtagtag"} {
+		if w := request("POST", path, url.Values{"profile": {profile}}); w.Code != 200 || !strings.Contains(w.Body.String(), "reconnectez-vous au hotspot") {
+			t.Fatal("failed to confirm reboot", w.Code, w.Body.String())
+		}
+	}
+	log, err := os.ReadFile(calls)
+	want := "--no-ask-password start nabos-select-makerfaire2018.service\n"
+	if err != nil || string(log) != strings.Repeat(want, 3)+"--no-ask-password start nabos-select-tagtagtag.service\n" || reboot.calls.Load() != 3 {
+		t.Fatal("unexpected selection calls", string(log), reboot.calls.Load(), err)
+	}
+	cookie := serviceSession(t, a)
+	if w := wifiRequest(h, "POST", path, form, cookie, hotspotAddress, origin, false); w.Code != http.StatusForbidden {
+		t.Fatal("configured device allowed board selection", w.Code)
+	}
+	for _, profile := range []string{"makerfaire2018", "tagtagtag"} {
+		a.env.BoardProfile = profile
+		if w := wifiRequest(a.routes(), "POST", path, form, cookie, hotspotAddress, origin, false); w.Code != http.StatusNotFound {
+			t.Fatal("selected device exposed the board picker", profile, w.Code)
+		}
+	}
 }
 
 func TestWifiBeforeAdminOnRealHotspot(t *testing.T) {

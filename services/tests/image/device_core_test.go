@@ -47,7 +47,62 @@ for (const unit of ['linux-voice-assistant.service','ssh.service','systemd-times
   assert.equal(decide(id,{user:'nab-app'},unit,'start'),'no');
   assert.equal(decide(id,core,unit,'enable'),'no');
 }
+for (const unit of ['nabos-select-tagtagtag.service','nabos-select-makerfaire2018.service']) {
+  const id='org.freedesktop.systemd1.manage-units';
+  assert.equal(decide(id,{user:'nab-app'},unit,'start'),'yes');
+  for (const user of ['nab-hardware','nab-audio','device-core'])
+    assert.equal(decide(id,{user},unit,'start'),'no');
+  for (const verb of ['stop','restart','enable'])
+    assert.equal(decide(id,{user:'nab-app'},unit,verb),'no');
+  assert.equal(decide('org.freedesktop.systemd1.manage-unit-files',{user:'nab-app'},unit,'start'),'no');
+}
+assert.equal(decide('org.freedesktop.systemd1.manage-units',{user:'nab-app'},'nabos-select-unselected.service','start'),'no');
 `)
+}
+
+func TestBoardSelectionHelper(t *testing.T) {
+	dir := t.TempDir()
+	raw := filepath.Join(dir, "environment")
+	fake := newFakes(t, dir, map[string]string{
+		"fw_printenv": `test "$*" = "-n NABOS_BOARD_PROFILE" || exit 1
+cat "$RAW_ENV"`,
+		"fw_setenv": `test "$#" = 2 && test "$1" = NABOS_BOARD_PROFILE || exit 1
+case ${SIMULATE:-} in
+	warning) echo "fsync failed" >&2 ;;
+	lost) ;;
+	*) echo "$2" > "$RAW_ENV" ;;
+esac`,
+	})
+	selectBoard := func(profile, boot, simulate string) result {
+		return execute(t, "", fake.env("NABOS_BOARD_PROFILE="+boot, "RUNTIME_DIRECTORY="+dir, "RAW_ENV="+raw, "SIMULATE="+simulate),
+			"sh", filepath.Join(repo, "nix/runtime/select-board.sh"), profile)
+	}
+	for _, current := range []string{"", "invalid", "tagtagtag", "warning\nunselected"} {
+		write(t, raw, current+"\n")
+		if r := selectBoard("makerfaire2018", "unselected", ""); r.code == 0 || read(t, raw) != current+"\n" {
+			t.Fatalf("selection overwrote %q: %+v", current, r)
+		}
+	}
+	write(t, raw, "unselected\n")
+	for _, tc := range [][3]string{{"invalid", "unselected", ""}, {"makerfaire2018", "tagtagtag", ""}, {"makerfaire2018", "unselected", "warning"}, {"makerfaire2018", "unselected", "lost"}} {
+		if r := selectBoard(tc[0], tc[1], tc[2]); r.code == 0 {
+			t.Fatalf("selection succeeded for %v", tc)
+		}
+	}
+	// Competing browsers may choose different profiles. Exactly one wins,
+	// retries of that profile succeed, and the loser cannot change it.
+	done := make(chan result, 2)
+	for _, profile := range []string{"tagtagtag", "makerfaire2018"} {
+		go func() { done <- selectBoard(profile, "unselected", "") }()
+	}
+	if first, second := <-done, <-done; (first.code == 0) == (second.code == 0) {
+		t.Fatalf("competing selections: %+v, %+v", first, second)
+	}
+	winner := strings.TrimSpace(read(t, raw))
+	write(t, fake.log, "")
+	if r := selectBoard(winner, "unselected", ""); r.code != 0 || strings.Contains(read(t, fake.log), "fw_setenv") {
+		t.Fatalf("retry of selected board: %+v", r)
+	}
 }
 
 func TestNetworkLockTmpfilesPreservesInode(t *testing.T) {

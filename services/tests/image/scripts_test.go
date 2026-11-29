@@ -313,6 +313,7 @@ type healthCase struct {
 	healthyAfter        int
 	own, other, otherFS string
 	sinks, sources      string
+	playbackOnly        bool
 	mounts              map[string]string
 	raucFails           bool // mark-good fails
 	stuck               bool // never healthy: stop the check after a few seconds
@@ -401,6 +402,9 @@ esac`, !c.deviceUnready, !c.hardwareUnready),
 	cmd.WaitDelay = 2 * time.Second
 	cmd.Env = append(os.Environ(), fake.env("NABOS_CMDLINE="+cmdline, "NABOS_HEALTH_TIMEOUT=2",
 		"NABOS_HEALTH_INTERVAL=1", "NABOS_PERSIST_LIB="+persistLib, "NABOS_BOOT_HEALTH="+marker)...)
+	if c.playbackOnly {
+		cmd.Env = append(cmd.Env, "NABOS_AUDIO_CARD=snd_rpi_hifiberry_dac", "NABOS_AUDIO_CAPTURE=0")
+	}
 	out, _ := cmd.Output()
 	if ctx.Err() != nil && !c.stuck {
 		t.Fatal("health check timed out")
@@ -413,6 +417,18 @@ esac`, !c.deviceUnready, !c.hardwareUnready),
 		verdict = read(t, marker)
 	}
 	return string(out), fake.calls(t), verdict
+}
+
+func TestHealthMakerFairePlaybackOnly(t *testing.T) {
+	sink := strings.ReplaceAll(wm8960Sink, "tagtagtag-sound", "snd_rpi_hifiberry_dac")
+	out, calls, verdict := checkHealth(t, healthCase{playbackOnly: true, sinks: sink, sources: nullMonitor})
+	if verdict != "good A\n" || slices.Contains(calls, "pactl list sources") {
+		t.Fatalf("playback-only slot not confirmed: %q %s %v", verdict, out, calls)
+	}
+	out, _, verdict = checkHealth(t, healthCase{playbackOnly: true, sinks: wm8960Sink + nullSink})
+	if verdict != "" || !strings.Contains(out, "no snd_rpi_hifiberry_dac playback sink") {
+		t.Fatalf("wrong sink confirmed a prototype slot: %q %s", verdict, out)
+	}
 }
 
 func TestHealth(t *testing.T) {
@@ -577,13 +593,8 @@ func TestHealth(t *testing.T) {
 
 func TestUserspaceHardwareImageContract(t *testing.T) {
 	config := read(t, filepath.Join(repo, "nix/hardware.nix"))
-	for _, required := range []string{`boot.kernelModules = [ "i2c-dev" "bcm2835-ws2812" ];`, "boot.extraModulePackages = [ packages.sound packages.led ];", `dtboFile = "${packages.led}/overlays/bcm2835-ws2812.dtbo";`} {
-		if !strings.Contains(config, required) {
-			t.Errorf("missing hardware integration: %s", required)
-		}
-	}
-	if !strings.Contains(read(t, filepath.Join(imageDir, "nabos-overlay.dts")), `&i2c1 { status = "okay"; };`) {
-		t.Error("slot DTB must enable I2C bus 1")
+	if !strings.Contains(config, `dtboFile = "${packages.led}/overlays/bcm2835-ws2812.dtbo";`) {
+		t.Error("missing WS2812 hardware overlay")
 	}
 	var lock struct{ Sources map[string]json.RawMessage }
 	if err := json.Unmarshal([]byte(read(t, filepath.Join(imageDir, "sources.lock.json"))), &lock); err != nil {

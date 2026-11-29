@@ -183,6 +183,9 @@ func (a *App) Run(ctx context.Context) error {
 	defer cancelRun()
 	a.ctx = ctx
 	defer a.device.Close()
+	if a.env.BoardProfile == "unselected" {
+		return a.serveHTTP(ctx)
+	}
 	a.agent.holdRecovery()
 	go a.eventLoop(ctx)
 	defer func() {
@@ -205,6 +208,14 @@ func (a *App) Run(ctx context.Context) error {
 	a.publishSettings(ctx)
 	a.startHA()
 	go a.deviceLoop(ctx)
+	go a.clockLoop(ctx)
+	go a.weatherLoop(ctx)
+	go a.networkLoop(ctx)
+	go a.servicesLoop(ctx)
+	return a.serveHTTP(ctx)
+}
+
+func (a *App) serveHTTP(ctx context.Context) error {
 	srv := &http.Server{Addr: a.env.HTTPAddr, Handler: a.routes(), ReadHeaderTimeout: 10 * time.Second}
 	defer func() {
 		shutdown, done := context.WithTimeout(context.Background(), 3*time.Second)
@@ -213,10 +224,6 @@ func (a *App) Run(ctx context.Context) error {
 	}()
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe() }()
-	go a.clockLoop(ctx)
-	go a.weatherLoop(ctx)
-	go a.networkLoop(ctx)
-	go a.servicesLoop(ctx)
 	slog.Info("nabos started", "version", a.env.Version, "http", a.env.HTTPAddr)
 	select {
 	case <-ctx.Done():

@@ -11,6 +11,8 @@ TIMEOUT=${NABOS_HEALTH_TIMEOUT:-300}
 INTERVAL=${NABOS_HEALTH_INTERVAL:-5}
 CMDLINE=${NABOS_CMDLINE:-/proc/cmdline}
 MARKER=${NABOS_BOOT_HEALTH:-/run/nabos-boot-health}
+AUDIO_CARD=${NABOS_AUDIO_CARD:-tagtagtag-sound}
+AUDIO_CAPTURE=${NABOS_AUDIO_CAPTURE:-1}
 rm -f "$MARKER"
 # DATA and PERSIST: what the NixOS initrd mounted before systemd.
 . "${NABOS_PERSIST_LIB:-/usr/lib/nabos/persist.sh}"
@@ -25,13 +27,13 @@ B) other=A other_part=/dev/mmcblk0p2 ;;
 *) echo "not booted from a RAUC slot, nothing to confirm"; exit 0 ;;
 esac
 
-# True when PipeWire exposes the TagTagTag WM8960 card itself: a real ALSA sink
+# True when PipeWire exposes the profile's physical card: a real ALSA sink
 # for "sinks", a non-monitor capture source for "sources". Device-core opens ALSA
 # lazily, so this is what proves the audio hardware; a null sink never matches.
 audio_card() {
-	runuser -u nab-audio -- env XDG_RUNTIME_DIR=/run/user/1004 LC_ALL=C pactl list "$1" 2> /dev/null | awk '
+	runuser -u nab-audio -- env XDG_RUNTIME_DIR=/run/user/1004 LC_ALL=C pactl list "$1" 2> /dev/null | awk -v name="$AUDIO_CARD" '
 		/^(Sink|Source) #/ { if (card && !monitor) found = 1; card = 0; monitor = 0 }
-		/alsa\.card_name = "tagtagtag-sound"/ { card = 1 }
+		$1 == "alsa.card_name" && $2 == "=" && $3 == "\"" name "\"" { card = 1 }
 		/^[[:space:]]*Monitor of Sink: / && $NF != "n/a" { monitor = 1 }
 		END { if (card && !monitor) found = 1; exit !found }'
 }
@@ -71,8 +73,10 @@ healthy() {
 		{ reason="nab-hardware D-Bus is not ready"; return 1; }
 	curl -fsS --max-time 5 -o /dev/null http://127.0.0.1/healthz ||
 		{ reason="nabos /healthz is not ready"; return 1; }
-	audio_card sinks || { reason="no tagtagtag-sound playback sink in PipeWire"; return 1; }
-	audio_card sources || { reason="no tagtagtag-sound capture source in PipeWire"; return 1; }
+	audio_card sinks || { reason="no $AUDIO_CARD playback sink in PipeWire"; return 1; }
+	if [ "$AUDIO_CAPTURE" = 1 ]; then
+		audio_card sources || { reason="no $AUDIO_CARD capture source in PipeWire"; return 1; }
+	fi
 }
 
 left() { fw_printenv -n "BOOT_$1_LEFT" 2> /dev/null || echo 0; }

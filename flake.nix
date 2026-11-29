@@ -14,6 +14,7 @@
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
       targets = (builtins.fromJSON (builtins.readFile ./image/sources.lock.json)).targets;
+      boardProfiles = import ./nix/board-profiles.nix;
       forSystems = nixpkgs.lib.genAttrs systems;
       mkImage = { buildSystem, target, version ? "dev-local" }:
         let
@@ -28,11 +29,15 @@
             };
             modules = [
               ./nix/system.nix
-              {
+              ({ config, lib, ... }: {
                 nixpkgs.buildPlatform = buildSystem;
                 nixpkgs.hostPlatform = if board.arm64 then "aarch64-linux"
                   else nixpkgs.lib.systems.examples.raspberryPi;
-              }
+                specialisation = lib.mkIf (!config.isSpecialisation)
+                  (lib.mapAttrs (name: _: {
+                    configuration.nabos.boardProfile = name;
+                  }) (removeAttrs boardProfiles [ "unselected" ]));
+              })
             ];
           };
           packages = import ./nix/packages.nix {
