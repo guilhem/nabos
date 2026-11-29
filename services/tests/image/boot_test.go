@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/guilhem/nabos/services/internal/bootlog"
 )
 
 const baseDTS = `/dts-v1/;
@@ -443,6 +445,85 @@ func bootTargets(t *testing.T, test func(*testing.T, string)) {
 		}
 		t.Run(target, func(t *testing.T) { test(t, target) })
 	}
+}
+
+func TestBootHistorySurvivesTheNextAttempt(t *testing.T) {
+	bootTargets(t, func(t *testing.T, target string) {
+		f := newBootFixture(t)
+		f.missing = map[string][]string{"b": {"initrd"}}
+		disk := f.disk(target, true, true, false)
+		card, err := os.OpenFile(disk, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer card.Close()
+		header := make([]byte, bootlog.SectorSize)
+		copy(header, bootlog.Magic)
+		if _, err := card.WriteAt(header, bootlog.Offset); err != nil {
+			t.Fatal(err)
+		}
+		const slotBOffset = bootOffset + 2*bootHalfSize + rootPartSize
+		broken := make([]byte, rootPartSize)
+		if _, err := card.ReadAt(broken, slotBOffset); err != nil {
+			t.Fatal(err)
+		}
+
+		_, output := f.boot(disk, "setenv BOOT_ORDER 'B A'; setenv BOOT_B_LEFT 3;", true)
+		noBoot(t, output, "A", "B")
+		f.state("BOOT_B_LEFT=2")
+
+		// Replace only the broken B filesystem, leaving RAUC state and the log
+		// untouched. The next real U-Boot process can reach the kernel command.
+		f.missing = nil
+		tree := f.slotTree("b", target, false)
+		part := filepath.Join(f.tmp, "repaired-b.ext4")
+		run(t, "", "mkfs.ext4", "-q", "-F", "-d", tree, part, fmt.Sprintf("%dk", rootPartSize/1024))
+		image, err := os.ReadFile(part)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := card.WriteAt(image, slotBOffset); err != nil {
+			t.Fatal(err)
+		}
+		lines, _ := f.boot(disk, "", true)
+		handoff := booting(t, lines, "B")
+		f.state("BOOT_B_LEFT=1")
+
+		if _, err := card.WriteAt(broken, slotBOffset); err != nil {
+			t.Fatal(err)
+		}
+		_, output = f.boot(disk, "", true)
+		noBoot(t, output, "A", "B")
+		lines, _ = f.boot(disk, "", true)
+		fallback := booting(t, lines, "A")
+		f.state("BOOT_B_LEFT=0")
+
+		history, err := bootlog.ReadDisk(disk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if history.Corrupt != 0 {
+			t.Fatalf("boot history has %d corrupt sectors", history.Corrupt)
+		}
+		var failed []uint64
+		var retried, recovered uint64
+		for _, record := range history.Records {
+			if record.Slot == "B" && record.Stage == "load-initrd" && record.Type == "error" {
+				failed = append(failed, record.Attempt)
+			}
+			if record.Slot == "B" && record.Stage == "kernel-handoff" && record.Type == "step" {
+				retried = record.Attempt
+			}
+			if record.Slot == "A" && record.Stage == "kernel-handoff" && record.Type == "step" {
+				recovered = record.Attempt
+			}
+		}
+		if len(failed) != 2 || retried <= failed[0] || retried >= failed[1] || recovered <= failed[1] ||
+			!strings.Contains(handoff, fmt.Sprintf("nabos.boot_attempt=%d", retried)) ||
+			!strings.Contains(fallback, fmt.Sprintf("nabos.boot_attempt=%d", recovered)) {
+			t.Fatalf("missing distinct failure, retry or fallback: %+v", history.Records)
+		}
+	})
 }
 
 func TestBootScript(t *testing.T) {

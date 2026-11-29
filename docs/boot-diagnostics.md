@@ -9,8 +9,37 @@ Factory reset erases these logs along with all other user data.
 
 ## Read the logs after rollback
 
-Connect to the working slot using the existing SSH account. The initrd logs are
-plain text and can be read from either native RAUC slot:
+Connect to the working slot using the existing SSH account. The structured
+U-Boot history includes attempts that failed before Linux started. Find both
+failed and successful attempts for a slot, or inspect one attempt by its ID.
+
+```sh
+sudo journalctl -t nabos-uboot NABOS_SLOT=B -o verbose
+sudo journalctl -t nabos-uboot NABOS_ATTEMPT=42 -o verbose
+sudo journalctl -t nabos-uboot NABOS_EVENT=error
+```
+
+Read `NABOS_STAGE` for the operation, `NABOS_EVENT` for the entry type and
+`ERRNO` for the error code when the command provides one. `NABOS_SEQ` gives
+the order of U-Boot entries. The `kernel-handoff` step precedes the watchdog
+and the kernel command. The `linux-reached` entry confirms that Linux reached
+the importer, and the initrd file records the same attempt as
+`uboot_attempt`. A last step with no later result can locate an interruption.
+Entries imported from a previous attempt have the Linux importer's
+`_BOOT_ID`. Use `NABOS_ATTEMPT` to correlate them.
+
+An older fallback slot can provide the raw region over SSH. With the
+`nabos-boot-log` executable from a current build, decode the region as a sparse
+card image on your workstation. The sample commands write a new local
+`boot-log.img` in the current directory.
+
+```sh
+ssh nabaztag 'sudo dd if=/dev/mmcblk0 bs=1M skip=3 count=1 status=none' > boot-log-region.bin
+dd if=boot-log-region.bin of=boot-log.img bs=1M seek=3 conv=sparse
+nabos-boot-log dump boot-log.img
+```
+
+The plain-text initrd logs can be read from either native RAUC slot:
 
 ```sh
 sudo cat /data/system/boot-logs/slot-A.initrd.log
@@ -41,6 +70,20 @@ computer with a recent systemd and use the same `--directory` commands there. Th
 Logs are private diagnostic data; inspect them before sharing them.
 
 ## Collection and recovery boundaries
+
+U-Boot keeps a bounded history in the 1 MiB reserved region before the FAT
+boot banks. At up to 64 sectors per attempt, it holds at least 31 complete
+maximum-size attempts before rotating. Linux imports from the region after
+mounting persistent data. The importer tracks the last synchronized event on
+`/data`. Factory reset clears the recognized region along with the persistent
+journal.
+
+The history starts when U-Boot can open the diagnostic region on the SD card.
+Console messages are buffered until the next recorded step or error. A hang or
+power cut can lose pending messages or the latest sector. Diagnostics stop for
+the current attempt on SD write failure. An older image can read the reserved
+region as shown above. A card with an occupied, unrecognized region continues
+booting with the pre-existing Linux diagnostics.
 
 The initrd collector starts asynchronously after the existing persistence code
 has mounted writable `/data`. It saves the buffered early journal and follows

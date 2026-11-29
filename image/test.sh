@@ -28,6 +28,8 @@ with open(disk, 'rb') as f:
     environment = f.read(0x10000)
     f.seek(2 * mib)
     assert f.read(0x10000) == environment, 'redundant environment differs'
+    f.seek(3 * mib)
+    assert f.read(mib) == b'NABOS_BOOT_LOG_V1'.ljust(mib, b'\0'), 'invalid factory boot history'
     for start, path in [(4 * mib, boot), (260 * mib, boot), (516 * mib, rootfs), (12804 * mib, data)]:
         f.seek(start)
         with open(path, 'rb') as component:
@@ -65,6 +67,7 @@ rauc info --keyring="$certificate" --output-format=json "$bundle" |
      .images[1].bootloader.checksum == $boot'
 unsquashfs -cat "$bundle" rauc-hook.sh | cmp - "$repo/image/rauc-hook.sh"
 unsquashfs -cat "$bundle" layout.sh | cmp - "$repo/image/layout.sh"
+unsquashfs -cat "$bundle" boot-log.sh | cmp - "$repo/image/boot-log.sh"
 unsquashfs -cat "$bundle" manifest.raucm > "$work/manifest.raucm"
 grep -qx 'filename=rauc-hook.sh' "$work/manifest.raucm"
 grep -Eq '^hooks=install-check;?$' "$work/manifest.raucm"

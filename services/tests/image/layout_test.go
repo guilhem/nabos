@@ -50,11 +50,15 @@ func genimagePartitions(t *testing.T) ([]string, map[string]map[string]string) {
 // Keep literal expected geometry independent of the production layout source.
 func TestCardLayout(t *testing.T) {
 	names, parts := genimagePartitions(t)
-	if !slices.Equal(names, []string{"uboot-env", "uboot-env-redund", "boot", "boot-redund", "rootfs-a", "rootfs-b", "data"}) {
+	if !slices.Equal(names, []string{"uboot-env", "uboot-env-redund", "boot-log", "boot", "boot-redund", "rootfs-a", "rootfs-b", "data"}) {
 		t.Fatalf("partitions %q", names)
 	}
 	if parts["uboot-env"]["in-partition-table"] != "false" || parts["uboot-env-redund"]["in-partition-table"] != "false" {
 		t.Error("environment copies must stay out of the partition table")
+	}
+	log := parts["boot-log"]
+	if log["in-partition-table"] != "false" || log["image"] != "boot-log.bin" || sizes(t, log["offset"]) != 3*MiB || sizes(t, log["size"]) != MiB {
+		t.Fatal("unexpected boot history geometry", log)
 	}
 	if parts["boot-redund"]["in-partition-table"] != "false" || parts["boot-redund"]["image"] != "boot.vfat" {
 		t.Error("the second boot copy must be prefilled outside the partition table")
@@ -68,7 +72,7 @@ func TestCardLayout(t *testing.T) {
 		t.Error("the boot partition must retain the MBR bootable flag")
 	}
 	end := 4 * MiB
-	for i, name := range names[2:] {
+	for i, name := range names[3:] {
 		size := []int{256, 256, 6144, 6144, 1024}[i] * MiB
 		if got := sizes(t, parts[name]["offset"]); got != end {
 			t.Errorf("%s offset %d, want %d (gap or overlap)", name, got, end)
@@ -177,6 +181,7 @@ func TestGeneratedLayout(t *testing.T) {
 	want := map[string]string{
 		"SECTOR_SIZE": "512", "DISK": "/dev/mmcblk0", "MMC_DEVICE": "0",
 		"ENV_OFFSET": "1048576", "ENV_OFFSET_REDUND": "2097152", "ENV_SIZE": "65536",
+		"BOOT_LOG_OFFSET": "3145728", "BOOT_LOG_SIZE": "1048576", "BOOT_LOG_MAGIC": "NABOS_BOOT_LOG_V1",
 		"BOOT_REGION_START": "4194304", "BOOT_REGION_SIZE": "536870912", "BOOT_SIZE": "268435456",
 		"BOOT_PRIMARY_OFFSET": "4194304", "BOOT_SECONDARY_OFFSET": "272629760",
 		"ROOT_SIZE": "6442450944", "ROOT_A_OFFSET": "541065216", "ROOT_B_OFFSET": "6983516160",

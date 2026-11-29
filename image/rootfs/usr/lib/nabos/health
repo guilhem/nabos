@@ -81,11 +81,17 @@ mark() {
 	printf '%s %s\n' "$1" "$slot" > "$MARKER.tmp" && chmod 0644 "$MARKER.tmp" && mv -f "$MARKER.tmp" "$MARKER"
 }
 
+log_verdict() {
+	command -v nabos-boot-log >/dev/null || return 0
+	timeout 2 nabos-boot-log linux "$1" || :
+}
+
 waited=0
 stay=
 until healthy; do
 	if [ "$waited" -ge "$TIMEOUT" ] && [ -z "$stay" ]; then
 		echo "slot $slot unhealthy after ${TIMEOUT}s: $reason"
+		log_verdict unhealthy
 		own=$(left "$slot")
 		# An empty slot (initial B) is no fallback even if it has attempts.
 		if [ "$(blkid -p -s TYPE -o value "$other_part" 2> /dev/null)" = ext4 ]; then
@@ -105,5 +111,10 @@ until healthy; do
 	waited=$((waited + INTERVAL))
 done
 echo "slot $slot healthy, marking it good"
-rauc status mark-good || exit
-mark good
+rauc status mark-good || {
+	rc=$?
+	log_verdict unconfirmed
+	exit "$rc"
+}
+mark good || exit
+log_verdict healthy

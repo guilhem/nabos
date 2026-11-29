@@ -1,0 +1,109 @@
+--- a/cmd/Kconfig
++++ b/cmd/Kconfig
+@@ -3129,6 +3129,10 @@
+ 	  single-stepping, inspecting variables, etc. This is supported only
+ 	  on PowerPC at present.
+ 
++config NABOS_BOOT_LOG
++	bool "NabOS offline boot diagnostics"
++	depends on (ARCH_BCM283X || SANDBOX) && BOOTMETH_RAUC && CONSOLE_MUX
++
+ config CMD_LOG
+ 	bool "log - Generation, control and access to logging"
+ 	select LOG
+--- a/cmd/Makefile
++++ b/cmd/Makefile
+@@ -119,6 +119,7 @@
+ obj-$(CONFIG_CMD_MDIO) += mdio.o
+ obj-$(CONFIG_CMD_PAUSE) += pause.o
+ obj-$(CONFIG_CMD_SLEEP) += sleep.o
++obj-$(CONFIG_NABOS_BOOT_LOG) += nabos-boot-log.o
+ obj-$(CONFIG_CMD_MMC) += mmc.o
+ obj-$(CONFIG_CMD_OPTEE_RPMB) += optee_rpmb.o
+ obj-$(CONFIG_CMD_OPTEE) += optee.o
+--- a/common/autoboot.c
++++ b/common/autoboot.c
+@@ -19,6 +19,7 @@
+ #include <malloc.h>
+ #include <memalign.h>
+ #include <menu.h>
++#include <nabos-boot-log.h>
+ #include <post.h>
+ #include <time.h>
+ #include <asm/global_data.h>
+@@ -504,7 +505,9 @@
+ 		if (lock)
+ 			prev = disable_ctrlc(1); /* disable Ctrl-C checking */
+ 
+-		run_command_list(s, -1, 0);
++		nabos_boot_log_begin();
++		if (run_command_list(s, -1, 0))
++			nabos_boot_log_error("autoboot-return", 0);
+ 
+ 		if (lock)
+ 			disable_ctrlc(prev);	/* restore Ctrl-C checking */
+--- a/boot/bootmeth_rauc.c
++++ b/boot/bootmeth_rauc.c
+@@ -18,6 +18,7 @@
+ #include <malloc.h>
+ #include <mapmem.h>
+ #include <part.h>
++#include <nabos-boot-log.h>
+ #include <string.h>
+ #include <linux/stringify.h>
+ #include <asm/cache.h>
+@@ -352,6 +353,7 @@
+ 			ret = env_save();
+ 			if (ret)
+ 				return log_msg_ret("env", ret);
++			nabos_boot_log_error("slot-attempts-exhausted", 0);
+ 			do_reset(NULL, 0, 0, NULL);
+ 		}
+ 		log_err("ERROR: No valid slot found\n");
+@@ -392,8 +394,11 @@
+ 
+ 	/* Find active, valid slot */
+ 	ret = find_active_slot(&active_slot, &active_slot_tries);
+-	if (ret)
+-		return log_msg_ret("env", ret);
++	if (ret) {
++		nabos_boot_log_error("slot-selection", ret);
++		return log_msg_ret("env", ret);
++	}
++	nabos_boot_log_slot(active_slot);
+ 
+ 	/* Kernel command line arguments */
+ 	sprintf(raucargs, "rauc.slot=%s", active_slot);
+@@ -412,13 +417,20 @@
+ 	if (ret)
+ 		return log_msg_ret("env", ret);
+ 	ret = env_save();
+-	if (ret)
+-		return log_msg_ret("env", ret);
++	if (ret) {
++		nabos_boot_log_error("slot-env-save", ret);
++		return log_msg_ret("env", ret);
++	}
++	nabos_boot_log_slot_saved(active_slot_tries - 1);
+ 
+ 	/* Load distro boot script */
++	nabos_boot_log_step("slot-script-load");
+ 	ret = distro_rauc_load_boot_script(bflow, slot);
+-	if (ret)
++	if (ret) {
++		nabos_boot_log_error("slot-script-load", ret);
+ 		return log_msg_ret("load", ret);
++	}
++	nabos_boot_log_step("slot-script-loaded");
+ 
+ 	log_info("INFO: Booting slot %s, %lu of %d tries left\n",
+ 		 active_slot, active_slot_tries, CONFIG_BOOTMETH_RAUC_DEFAULT_TRIES);
+@@ -442,6 +454,8 @@
+ 	/* Run distro boot script */
+ 	addr = map_to_sysmem(bflow->buf);
+ 	ret = cmd_source_script(addr, NULL, NULL);
++	/* A boot script returning to U-Boot did not transfer control. */
++	nabos_boot_log_error("slot-script-return", 0);
+ 	if (ret)
+ 		return log_msg_ret("boot", ret);
+ 

@@ -153,6 +153,8 @@ recovery_reset() {
         recovery_log "format or fresh filesystem verification failed; reset remains pending"
         return 1
     fi
+    boot_log_update reset "$RECOVERY_DISK" "$RECOVERY_WORK/boot-log-check" ||
+        { recovery_log "boot history cleanup failed; reset remains pending"; return 1; }
     case $RECOVERY_SLOT in A) order='A B' ;; B) order='B A' ;; esac
     # One redundant-environment transaction; a cut before it leaves reset pending.
     printf 'BOOT_%s_LEFT %s\nBOOT_ORDER %s\nNABOS_RESET_SLOT\nnabos_recovery_action\n' \

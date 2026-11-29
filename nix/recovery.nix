@@ -4,7 +4,7 @@ let
   commands = with pkgs;
     [ { source = runtimeShell; target = "/bin/sh"; } ]
     ++ map (name: { source = "${coreutils}/bin/${name}"; target = "/bin/${name}"; })
-      [ "cat" "mkdir" "mv" "sleep" "stat" "sync" "timeout" ]
+      [ "cat" "dd" "mkdir" "mv" "sha256sum" "sleep" "stat" "sync" "timeout" ]
     ++ map (name: { source = "${util-linux}/bin/${name}"; target = "/bin/${name}"; })
       [ "blkid" "mount" "umount" "sfdisk" ]
     ++ map (name: { source = "${e2fsprogs}/bin/${name}"; target = "/bin/${name}"; })
@@ -29,7 +29,9 @@ nativePkgs.makeInitrdNG {
   compressor = "zstd";
   contents = [
     { source = ./runtime/recovery-init.sh; target = "/init"; }
-    { source = ./runtime/recovery.sh; target = "/lib/nabos-recovery.sh"; }
+    { source = pkgs.writeText "nabos-recovery.sh"
+        (builtins.readFile ../image/boot-log.sh + builtins.readFile ./runtime/recovery.sh);
+      target = "/lib/nabos-recovery.sh"; }
     { source = ../image/layout.sh; target = "/lib/nabos-layout.sh"; }
     { source = ./runtime/recovery-led.sh; target = "/bin/nabos-recovery-led"; }
     { source = modules + "/lib/modules"; target = "/lib/modules"; }

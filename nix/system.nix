@@ -25,7 +25,7 @@ let
     ${builtins.readFile ./runtime/initrd-persist.sh}
   '';
   health = pkgs.writeShellScript "nabos-health" ''
-    export PATH=${lib.makeBinPath tools}
+    export PATH=${lib.makeBinPath (tools ++ [ packages.nabos ])}
     ${lib.replaceStrings
       [ "/usr/lib/nabos/persist.sh" ] [ "${persistLibrary}" ]
       (builtins.readFile (rootfs + "/usr/lib/nabos/health"))}
@@ -67,6 +67,7 @@ in
     ./audio.nix
     ./network.nix
     ./diagnostics.nix
+    (import ./boot-log-service.nix { inherit lib pkgs; package = packages.nabos; })
     {
       # buildEnv otherwise requests meta.outputsToInstall (including manuals),
       # even though the appliance never links their directories into its profile.
