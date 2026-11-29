@@ -65,3 +65,30 @@ if [ -s "$transaction.errors" ]; then
     reject "running slot write reported an error"
 fi
 [ "$(fw_printenv -n NABOS_ROLLBACK_SLOT)" = "$running" ] || reject "running slot was not persisted"
+
+# Older cards can claim the reserved space once. Validate the on-disk MBR as
+# well as the kernel partition geometry above before writing outside a partition.
+initialize_boot_log() {
+    case $running in A) root=$NABOS_ROOT_A_PARTITION ;; B) root=$NABOS_ROOT_B_PARTITION ;; esac
+    [ -b "$NABOS_DISK" ] && [ "$(stat -c '%t:%T' "$NABOS_DISK")" = b3:0 ] &&
+        [ "$(blockdev --getss "$NABOS_DISK")" = "$NABOS_SECTOR_SIZE" ] &&
+        [ "$(findmnt --raw -n -o MAJ:MIN,FSTYPE --mountpoint /)" = "179:$root ext4" ] &&
+        [ "$(blkid -p -s LABEL -o value "${NABOS_DISK}p$root")" = nabos-root ] &&
+        [ "$(blkid -p -s LABEL -o value "${NABOS_DISK}p$NABOS_BOOT_PARTITION")" = NABOSBOOT ] &&
+        [ "$(blkid -p -s TYPE -o value "${NABOS_DISK}p$NABOS_BOOT_PARTITION")" = vfat ] &&
+        [ "$(blkid -p -s LABEL -o value "${NABOS_DISK}p$NABOS_DATA_PARTITION")" = nabos-data ] &&
+        [ "$(blkid -p -s PTTYPE -o value "$NABOS_DISK")" = dos ] || return 1
+    table=$(partx --raw --noheadings --output NR,START,SECTORS,TYPE,FLAGS "$NABOS_DISK") || return 1
+    data_sectors=$(cat "/sys/class/block/${disk_name}p${NABOS_DATA_PARTITION}/size") || return 1
+    disk_sectors=$(blockdev --getsz "$NABOS_DISK") || return 1
+    [ "$disk_sectors" -ge "$((NABOS_DATA_OFFSET / NABOS_SECTOR_SIZE + data_sectors))" ] || return 1
+    expected="1 $boot_start $((NABOS_BOOT_SIZE / NABOS_SECTOR_SIZE)) $(printf '0x%x' "$NABOS_BOOT_PARTITION_TYPE") 0x80
+2 $((NABOS_ROOT_A_OFFSET / NABOS_SECTOR_SIZE)) $((NABOS_ROOT_SIZE / NABOS_SECTOR_SIZE)) $NABOS_ROOT_PARTITION_TYPE 0x0
+3 $((NABOS_ROOT_B_OFFSET / NABOS_SECTOR_SIZE)) $((NABOS_ROOT_SIZE / NABOS_SECTOR_SIZE)) $NABOS_ROOT_PARTITION_TYPE 0x0
+4 $((NABOS_DATA_OFFSET / NABOS_SECTOR_SIZE)) $data_sectors $NABOS_DATA_PARTITION_TYPE 0x0"
+    [ "$table" = "$expected" ] && [ -r "${0%/*}/boot-log.sh" ] || return 1
+    # shellcheck source=image/boot-log.sh
+    . "${0%/*}/boot-log.sh"
+    boot_log_update initialize "$NABOS_DISK" "$transaction"
+}
+initialize_boot_log || echo "nabos: boot history initialization skipped or unsuccessful" >&2

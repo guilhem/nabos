@@ -42,6 +42,12 @@ func diskRangeHash(t *testing.T, disk string, offset, size int64) []byte {
 	return h.Sum(nil)
 }
 
+func factoryBootLog() []byte {
+	region := make([]byte, MiB)
+	copy(region, "NABOS_BOOT_LOG_V1")
+	return region
+}
+
 func checkInitialCard(t *testing.T, disk string) {
 	t.Helper()
 	f, err := os.Open(disk)
@@ -78,6 +84,10 @@ func checkInitialCard(t *testing.T, disk string) {
 			t.Errorf("initial copies differ at %d and %d", region.first, region.second)
 		}
 	}
+	history := sha256.Sum256(factoryBootLog())
+	if !bytes.Equal(diskRangeHash(t, disk, 3*MiB, MiB), history[:]) {
+		t.Fatal("invalid initial boot history region")
+	}
 	if fi, err := f.Stat(); err != nil || fi.Size() != 13828*MiB {
 		t.Fatalf("unexpected card size: %v, %v", fi, err)
 	}
@@ -104,6 +114,7 @@ func TestGeneratedCardLayout(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	write(t, filepath.Join(tmp, "images/boot-log.bin"), string(factoryBootLog()))
 	run(t, "", "genimage", "--config", filepath.Join(imageDir, "genimage.cfg"),
 		"--rootpath", filepath.Join(tmp, "empty"), "--inputpath", filepath.Join(tmp, "images"),
 		"--outputpath", filepath.Join(tmp, "images"), "--tmppath", filepath.Join(tmp, "genimage"))
@@ -159,7 +170,7 @@ func TestSignedCompleteBundle(t *testing.T) {
 			if !strings.Contains(manifest, "compatible="+compatible+"\n") || !strings.Contains(manifest, "format=verity") || !strings.Contains(manifest, "filename=rauc-hook.sh\n") || !strings.Contains(manifest, "hooks=install-check") || strings.Index(manifest, "[image.rootfs]") >= strings.Index(manifest, "[image.bootloader]") {
 				t.Fatalf("format or image order: %s", manifest)
 			}
-			for _, name := range []string{"rauc-hook.sh", "layout.sh"} {
+			for _, name := range []string{"rauc-hook.sh", "layout.sh", "boot-log.sh"} {
 				if got := run(t, "", "unsquashfs", "-cat", bundle, name); got != read(t, filepath.Join(imageDir, name)) {
 					t.Fatalf("signed bundle changed %s", name)
 				}

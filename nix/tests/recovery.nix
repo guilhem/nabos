@@ -3,7 +3,7 @@ let
   # BRD provides a disposable VM disk; only its major differs from the Pi SD.
   library = pkgs.writeText "recovery-vm-library"
     (pkgs.lib.replaceStrings [ "179:" ] [ "1:" ]
-      (builtins.readFile ../runtime/recovery.sh));
+      (builtins.readFile ../../image/boot-log.sh + builtins.readFile ../runtime/recovery.sh));
   environment = pkgs.writeText "recovery-vm-environment" ''
     BOOT_ORDER=B A
     BOOT_A_LEFT=0
@@ -50,6 +50,11 @@ let
     printf '/dev/mmcblk0 0x100000 0x10000\n/dev/mmcblk0 0x200000 0x10000\n' > /run/fw_env.config
     mkenvimage -r -s 0x10000 -o /run/environment.bin ${environment}
     for offset in 1 2; do dd if=/run/environment.bin of=/dev/mmcblk0 bs=1M seek=$offset conv=notrunc status=none; done
+    . ${../../image/layout.sh}
+    printf '%s' "$NABOS_BOOT_LOG_MAGIC" > /run/clean-history
+    truncate -s "$NABOS_BOOT_LOG_SIZE" /run/clean-history
+    dd if=/run/clean-history of=/dev/mmcblk0 bs=1M seek=3 conv=notrunc status=none
+    printf 'previous boot' | dd of=/dev/mmcblk0 bs=512 seek=6145 conv=notrunc status=none
     for offset in 4 260 516 6660; do
       printf 'immutable boot/root/public certificate sentinel' | dd of=/dev/mmcblk0 bs=1M seek=$offset conv=notrunc status=none
     done
@@ -118,6 +123,7 @@ in pkgs.testers.runNixOSTest {
     assert "ro" in machine.succeed("findmnt -n -o OPTIONS --mountpoint /").strip().split(",")
     machine.fail("touch /.recovery-readonly-probe")
     machine.succeed("test-recovery-reset")
+    machine.succeed("dd if=/dev/mmcblk0 bs=1M skip=3 count=1 status=none | cmp - /run/clean-history")
     assert machine.succeed(prefix) == before
     machine.succeed(certificates)
     machine.succeed("test $(fw_printenv -c /run/fw_env.config -n BOOT_A_LEFT) = 3")

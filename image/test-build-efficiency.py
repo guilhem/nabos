@@ -123,7 +123,7 @@ elif name == 'debugfs' and os.environ.get('FIXTURE_VALIDATION'):
             print('Type: regular User: 0 Group: 0 Mode: 0644')
 elif name == 'unsquashfs':
     assert args[0] == '-cat', args
-    if args[-1] in ('rauc-hook.sh', 'layout.sh'):
+    if args[-1] in ('rauc-hook.sh', 'layout.sh', 'boot-log.sh'):
         sys.stdout.write((repo / 'image' / args[-1]).read_text())
     else:
         assert args[-1] == 'manifest.raucm', args
@@ -141,7 +141,7 @@ class BuildEfficiency(unittest.TestCase):
         image = self.repo / 'image'
         image.mkdir(parents=True)
         for file in ('build.sh', 'test-artifact.sh', 'benchmark.sh', 'manifest.raucm.in',
-                     'sources.lock.json', 'genimage.cfg', 'rauc-hook.sh', 'layout.sh'):
+                     'sources.lock.json', 'genimage.cfg', 'rauc-hook.sh', 'layout.sh', 'boot-log.sh'):
             shutil.copy2(IMAGE / file, image / file)
         (image / 'boot').mkdir()
         for name in ('boot.cmd', 'slot.cmd'):
@@ -301,7 +301,7 @@ class BuildEfficiency(unittest.TestCase):
                         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                     expected_hash_calls = 1 if stage == 'corrupt' else 2
                     self.assertEqual(self.calls('sha256sum'), [list(map(str, files))] * expected_hash_calls)
-                    self.assertEqual(len(self.calls('unsquashfs')), 0 if stage == 'corrupt' else 3)
+                    self.assertEqual(len(self.calls('unsquashfs')), 0 if stage == 'corrupt' else 4)
                     self.assertEqual(self.calls('dd'), [])
                     self.assertEqual(self.calls('e2fsck'), [['-fn', str(files[1])], ['-fn', str(files[3])]])
                     data_checks = [args for args in self.calls('debugfs') if '/rauc' in args[1]]

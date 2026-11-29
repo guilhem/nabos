@@ -15,6 +15,9 @@ let
     cp ${../image/boot/nabos-recovery-test.c} cmd/nabos-recovery-test.c
     cp ${../image/boot/ws2812-encode.h} cmd/ws2812-encode.h
     cp ${../image/boot/nabos-sandbox.c} cmd/nabos-sandbox.c
+    cp ${../image/boot/nabos-boot-log.c} cmd/nabos-boot-log.c
+    cp ${../image/boot/nabos-boot-log.h} include/nabos-boot-log.h
+    cp ${../image/boot/boot-log-layout.h} include/boot-log-layout.h
   '';
   ubootRecoveryCheck = ''
     ${pkgs.buildPackages.stdenv.cc}/bin/cc -std=c11 -Wall -Wextra -Werror \
@@ -60,7 +63,7 @@ rec {
     name = "nabos";
     src = ../services;
     vendorHash = "sha256-sJvbQpAYLk2rsA/t54VwHSGVYsDLXjK5dne4p9Y2G6Y=";
-    subPackages = [ "cmd/nabos" ];
+    subPackages = [ "cmd/nabos" "cmd/nabos-boot-log" ];
     doCheck = native;
     env = { CGO_ENABLED = 0; GOARM = board.goarm; };
     ldflags = [ "-s" "-w" ];
@@ -126,7 +129,7 @@ rec {
   uboot = pkgs.buildUBoot {
     version = lock.tools.uboot;
     src = source "uboot";
-    extraPatches = [ ../image/boot/uboot-nabos-recovery.patch ];
+    extraPatches = [ ../image/boot/uboot-nabos-recovery.patch ../image/boot/uboot-nabos-boot-log.patch ];
     preConfigure = ubootRecoverySources;
     defconfig = board.uboot_defconfig;
     extraConfig = builtins.readFile ../image/boot/layout.config
@@ -169,16 +172,19 @@ rec {
   uboot-sandbox = pkgs.buildPackages.buildUBoot {
     version = lock.tools.uboot;
     src = source "uboot";
-    extraPatches = [ ../image/boot/uboot-nabos-recovery.patch ];
+    extraPatches = [ ../image/boot/uboot-nabos-recovery.patch ../image/boot/uboot-nabos-boot-log.patch ];
     preConfigure = ubootRecoverySources;
     doCheck = true;
     checkPhase = ubootRecoveryCheck + ''
       ./u-boot -d u-boot.dtb -c nabos_recovery_test
       python3 ${../image/boot/test-uboot-mmc.py} ./u-boot ${pkgs.buildPackages.dtc}/bin/dtc
+      python3 ${../image/boot/test-uboot-log.py} ./u-boot ${pkgs.buildPackages.dtc}/bin/dtc ${../image/layout.json}
     '';
     defconfig = "sandbox_defconfig";
     extraConfig = builtins.readFile ../image/boot/layout.config + ''
       CONFIG_NABOS_RECOVERY=y
+      CONFIG_CONSOLE_MUX=y
+      CONFIG_NABOS_BOOT_LOG=y
       CONFIG_CMD_NVEDIT_LOAD=y
       CONFIG_BOOTSTD=y
       CONFIG_BOOTSTD_FULL=y
@@ -197,6 +203,7 @@ rec {
     postConfigure = ''
       make olddefconfig
       grep -qxF CONFIG_NABOS_RECOVERY=y .config
+      grep -qxF CONFIG_NABOS_BOOT_LOG=y .config
       grep -qxF CONFIG_CMD_NVEDIT_LOAD=y .config
       grep -qxF CONFIG_ENV_IS_IN_MMC=y .config
       grep -qxF CONFIG_ENV_REDUNDANT=y .config

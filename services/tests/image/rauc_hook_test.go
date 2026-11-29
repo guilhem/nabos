@@ -1,8 +1,10 @@
 package image
 
 import (
+	"bytes"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -29,21 +31,89 @@ func installCheckFixture(t *testing.T) (string, string, fakeCommands) {
 		t.Fatal(err)
 	}
 	write(t, filepath.Join(dir, "cmdline"), "root=/dev/mmcblk0p2 rauc.slot=A quiet\n")
+	disk := filepath.Join(dir, "mmcblk0")
+	write(t, disk, "disposable fixture disk")
+	if err := os.Truncate(disk, 4*MiB); err != nil {
+		t.Fatal(err)
+	}
 	hook := strings.NewReplacer("/sys/class/block", filepath.Join(dir, "sys"),
+		"disk_name=${NABOS_DISK##*/}", "NABOS_DISK="+disk+"\ndisk_name=${NABOS_DISK##*/}",
+		`[ -b "$NABOS_DISK" ]`, `[ -f "$NABOS_DISK" ]`,
 		"/proc/cmdline", filepath.Join(dir, "cmdline"),
 		"/usr/share/nabos", filepath.Join(dir, "usr/share/nabos"),
 		"/run/nabos-rollback", filepath.Join(dir, "run/nabos-rollback"),
 		"/etc/rauc", filepath.Join(dir, "etc/rauc"), "/data", filepath.Join(dir, "data")).
 		Replace(read(t, filepath.Join(imageDir, "rauc-hook.sh")))
 	write(t, filepath.Join(dir, "layout.sh"), read(t, filepath.Join(imageDir, "layout.sh")))
+	write(t, filepath.Join(dir, "boot-log.sh"), read(t, filepath.Join(imageDir, "boot-log.sh")))
 	path := filepath.Join(dir, "hook.sh")
 	write(t, path, hook)
 	fake := newFakes(t, dir, map[string]string{
-		"findmnt":     `printf '%s\n' "${MOUNT_SOURCE:-/dev/mmcblk0p4 ext4}"`,
+		"findmnt": `case "$*" in
+*'--mountpoint /') echo "${TEST_ROOT:-179:2 ext4}";;
+*) echo "${MOUNT_SOURCE:-` + disk + `p4 ext4}";; esac`,
+		"stat":     `if [ "$*" = "-c %t:%T ` + disk + `" ]; then echo b3:0; else exec ` + must(exec.LookPath("stat")) + ` "$@"; fi`,
+		"blockdev": `case $1 in --getss) echo 512;; --getsz) echo "${TEST_SECTORS:-30416896}";; *) exit 1;; esac`,
+		"blkid": `case "$3:$6" in
+PTTYPE:*) echo dos;; TYPE:*p1) echo vfat;; LABEL:*p1) echo NABOSBOOT;;
+LABEL:*p[23]) echo nabos-root;; LABEL:*p4) echo "${TEST_DATA_LABEL:-nabos-data}";; *) exit 1;; esac`,
+		"partx":       `cat "` + dir + `/table"`,
 		"fw_setenv":   `test "${ENV_WRITE_FAIL:-0}" != 1 || exit 42; test "${ENV_WRITE_WARNING:-0}" != 1 || echo "fsync failed on SD environment" >&2; awk '$1 == "NABOS_ROLLBACK_SLOT" {print $2}' "$2" > ` + filepath.Join(dir, "environment"),
 		"fw_printenv": `test "${ENV_READ_FAIL:-0}" != 1 || exit 42; test "${ENV_READ_VALUE:-}" = "" || { echo "$ENV_READ_VALUE"; exit; }; cat ` + filepath.Join(dir, "environment"),
 	})
+	write(t, filepath.Join(dir, "table"), "1 8192 524288 0xc 0x80\n2 1056768 12582912 0x83 0x0\n3 13639680 12582912 0x83 0x0\n4 26222592 2097152 0x83 0x0\n")
 	return dir, path, fake
+}
+
+func TestRaucBootHistoryProvisioning(t *testing.T) {
+	for _, scenario := range []string{"empty", "switched-grown", "already-owned", "unknown-tail", "unknown-header", "foreign-root", "different-mbr", "foreign-label", "undersized-card", "short-read"} {
+		t.Run(scenario, func(t *testing.T) {
+			dir, hook, fake := installCheckFixture(t)
+			disk := filepath.Join(dir, "mmcblk0")
+			before := []byte(read(t, disk))
+			start := 3 * MiB
+			var extra []string
+			switch scenario {
+			case "switched-grown":
+				write(t, filepath.Join(dir, "cmdline"), "rauc.slot=B")
+				write(t, filepath.Join(dir, "sys/mmcblk0p1/start"), "532480")
+				write(t, filepath.Join(dir, "sys/mmcblk0p4/size"), "4194304")
+				table := filepath.Join(dir, "table")
+				write(t, table, strings.NewReplacer("8192 ", "532480 ", "2097152 ", "4194304 ").Replace(read(t, table)))
+				extra = append(extra, "TEST_ROOT=179:3 ext4")
+			case "already-owned":
+				copy(before[start:], "NABOS_BOOT_LOG_V1")
+				before[start+512] = 9
+			case "unknown-tail":
+				before[len(before)-1] = 1
+			case "unknown-header":
+				copy(before[start:], "NABOS_BOOT_LOG_V2")
+			case "foreign-root":
+				extra = append(extra, "TEST_ROOT=8:2 ext4")
+			case "foreign-label":
+				extra = append(extra, "TEST_DATA_LABEL=other")
+			case "undersized-card":
+				extra = append(extra, "TEST_SECTORS=28319743")
+			case "different-mbr":
+				write(t, filepath.Join(dir, "table"), strings.ReplaceAll(read(t, filepath.Join(dir, "table")), "0x83", "0x82"))
+			case "short-read":
+				before = before[:len(before)-1]
+			}
+			if err := os.WriteFile(disk, before, 0600); err != nil {
+				t.Fatal(err)
+			}
+			env := fake.env(append(extra, "RAUC_SYSTEM_COMPATIBLE=nabos-native-rauc-zero2-arm64", "RAUC_MF_COMPATIBLE=nabos-native-rauc-zero2-arm64")...)
+			if r := execute(t, "", env, "sh", hook, "install-check"); r.code != 0 {
+				t.Fatalf("diagnostic initialization blocked install: %s", r.stderr)
+			}
+			if scenario == "empty" || scenario == "switched-grown" {
+				copy(before[start:], "NABOS_BOOT_LOG_V1")
+			}
+			if !bytes.Equal([]byte(read(t, disk)), before) {
+				t.Fatal("unexpected write to fixture disk")
+			}
+		})
+	}
 }
 
 func TestRaucNativeInstallCheck(t *testing.T) {

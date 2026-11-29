@@ -58,6 +58,7 @@ func TestRaucBootMBRIntegration(t *testing.T) {
 	run(t, "", "mkfs.ext4", "-q", "-F", "-L", "nabos-data", "-d", filepath.Join(dir, "data-fixture"), data)
 	raBoot(t, bootA, "initial")
 	write(t, filepath.Join(dir, "uboot.env.txt"), read(t, filepath.Join(bootDir, "uboot.env"))+read(t, filepath.Join(bootDir, "layout.env")))
+	write(t, filepath.Join(images, "boot-log.bin"), string(factoryBootLog()))
 	run(t, "", "mkenvimage", "-r", "-s", "0x10000", "-o", filepath.Join(images, "uboot.env"), filepath.Join(dir, "uboot.env.txt"))
 	run(t, "", "genimage", "--config", filepath.Join(imageDir, "genimage.cfg"), "--rootpath", filepath.Join(dir, "empty"), "--inputpath", images, "--outputpath", images, "--tmppath", filepath.Join(dir, "genimage-tmp"))
 	disk := filepath.Join(images, "sdcard.img")
@@ -82,6 +83,13 @@ func TestRaucBootMBRIntegration(t *testing.T) {
 	if err := syscall.Flock(int(diskDevice.Fd()), syscall.LOCK_EX); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := diskDevice.WriteAt([]byte("boot history sentinel"), 3*MiB+512); err != nil {
+		t.Fatal(err)
+	}
+	if err := diskDevice.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	history := raRangeHash(t, loop, 3*MiB, MiB)
 	for _, n := range []string{"p2", "p3", "p4"} {
 		if _, err := os.Stat(loop + n); err != nil {
 			t.Fatalf("loop partition %s: %v", loop+n, err)
@@ -102,6 +110,9 @@ func TestRaucBootMBRIntegration(t *testing.T) {
 	}
 	assertData := func() {
 		t.Helper()
+		if raRangeHash(t, loop, 3*MiB, MiB) != history {
+			t.Fatal("installation changed boot history")
+		}
 		info, err := os.Stat(settings)
 		if err != nil {
 			t.Fatal(err)
@@ -401,6 +412,7 @@ func raBundle(t *testing.T, dir, name, compatible, root, boot, key, cert, hook s
 	} else {
 		raExecutable(t, filepath.Join(input, "rauc-hook.sh"), hook)
 		write(t, filepath.Join(input, "layout.sh"), read(t, filepath.Join(imageDir, "layout.sh")))
+		write(t, filepath.Join(input, "boot-log.sh"), read(t, filepath.Join(imageDir, "boot-log.sh")))
 	}
 	manifest = strings.ReplaceAll(manifest, "@COMPATIBLE@", compatible)
 	manifest = strings.ReplaceAll(manifest, "@VERSION@", name)

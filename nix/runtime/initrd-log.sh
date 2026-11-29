@@ -26,11 +26,13 @@ case ${1:-collect} in
         cmdline=$(cat /proc/cmdline)
         slot=
         version=unknown
+        attempt=
         for arg in $cmdline; do
             case $arg in
                 rauc.slot=A) slot=A ;;
                 rauc.slot=B) slot=B ;;
                 init=*) version=${arg#init=} ;;
+                nabos.boot_attempt=*) attempt=${arg#nabos.boot_attempt=} ;;
             esac
         done
         [ -n "$slot" ]
@@ -42,6 +44,10 @@ case ${1:-collect} in
             printf 'boot_id=%s\n' "$(cat /proc/sys/kernel/random/boot_id)"
             printf 'cmdline=%s\n' "$cmdline"
             printf 'version=%s\n' "$version"
+            case $attempt in
+                ''|*[!0-9]*) ;;
+                *) printf 'uboot_attempt=%s\n' "$attempt" ;;
+            esac
         } >> "$file"
         # shortcut: forced reboot can lose the last line; add a snapshot only if field evidence requires it.
         exec journalctl --boot=0 --follow --lines=all --no-pager --output=short-monotonic >> "$file"

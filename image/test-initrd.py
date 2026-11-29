@@ -56,7 +56,7 @@ def check(archive, recovery=False):
                 '/dev/mmcblk0 0x100000 0x10000', '/dev/mmcblk0 0x200000 0x10000']
             path = next(line.split('=', 1)[1] for line in script.splitlines()
                         if line.startswith('PATH='))
-            for command in ('sleep', 'mkdir', 'cat', 'stat', 'sfdisk', 'awk', 'grep',
+            for command in ('sleep', 'mkdir', 'cat', 'dd', 'sha256sum', 'stat', 'sfdisk', 'awk', 'grep',
                             'mkfs.ext4', 'e2fsck', 'blkid', 'sync', 'mount', 'umount',
                             'fw_setenv', 'fw_printenv', 'timeout', 'modprobe', 'reboot'):
                 candidates = [root / directory.lstrip('/') / command for directory in path.split(':')]

@@ -1,5 +1,25 @@
-{ pkgs }:
+{ pkgs, bootLogPackage }:
 let
+  geometry = builtins.fromJSON (builtins.readFile ../../image/layout.json);
+  ubootEvents = pkgs.runCommand "uboot-boot-log-fixture" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+    python <<'PY'
+    import os
+    import struct
+    import zlib
+
+    def event(seq, attempt, kind, stage, message):
+        stage = stage.encode()
+        message = message.encode()
+        payload = struct.pack("<QQIIHBB32s444s", seq, attempt, 100, 0,
+                              len(message), kind, ord("B"), stage, message)
+        return b"NBL1" + struct.pack("<I", zlib.crc32(payload)) + payload
+
+    with open(os.environ["out"], "wb") as out:
+        out.write(b"NABOS_BOOT_LOG_V1".ljust(512, b"\0"))
+        out.write(event(1, 1, 3, "load-initrd", "Initrd load failed"))
+        out.write(event(2, 2, 1, "kernel-handoff", "Artifacts ready"))
+    PY
+  '';
   seeds = pkgs.runCommand "boot-log-state-seeds" { } ''
     mkdir -p $out/etc/NetworkManager/system-connections $out/var/lib/{NetworkManager,systemd/timesync,tagtagtag-sound,nabos}
   '';
@@ -30,7 +50,16 @@ in pkgs.testers.runNixOSTest {
   name = "nabos-boot-logs";
   globalTimeout = 240;
   nodes.machine = { config, lib, modulesPath, ... }: {
-    imports = [ ../diagnostics.nix "${modulesPath}/profiles/image-based-appliance.nix" ];
+    imports = [
+      ../diagnostics.nix
+      "${modulesPath}/profiles/image-based-appliance.nix"
+      (import ../boot-log-service.nix {
+        inherit pkgs lib;
+        package = bootLogPackage;
+        disk = "/dev/vda";
+        dataPartition = "/dev/vda4";
+      })
+    ];
     system.stateVersion = "26.05";
     system.nixos-init.enable = true;
     system.activatable = false;
@@ -42,7 +71,7 @@ in pkgs.testers.runNixOSTest {
     environment.usrbinenv = null;
     environment.etc."NetworkManager/system-connections/.keep".text = "";
     boot.tmp.useTmpfs = true;
-    boot.kernelParams = [ "rauc.slot=A" ];
+    boot.kernelParams = [ "rauc.slot=A" "nabos.boot_attempt=3" ];
     boot.initrd.kernelModules = [ "virtio_blk" "ext4" ];
     virtualisation = {
       diskImage = null;
@@ -80,7 +109,7 @@ in pkgs.testers.runNixOSTest {
         script = ''
           while [ ! -b /dev/vda ]; do sleep 0.1; done
           if [ ! -b /dev/vda4 ]; then
-            printf ',1M,L\n,1M,L\n,1M,L\n,,L\n' | sfdisk /dev/vda
+            printf '8192,1M,L\n10240,1M,L\n12288,1M,L\n14336,,L\n' | sfdisk /dev/vda
             partx -u /dev/vda
             while [ ! -b /dev/vda4 ]; do sleep 0.1; done
             mkfs.ext4 -F /dev/vda4
@@ -135,6 +164,8 @@ in pkgs.testers.runNixOSTest {
         machine.fail("pgrep -f '^journalctl --boot=0 --follow'")
 
     healthy()
+    machine.succeed("grep -qx uboot_attempt=3 /data/system/boot-logs/slot-A.initrd.log")
+    machine.succeed("dd if=${ubootEvents} of=/dev/vda bs=512 seek=${toString (geometry.boot_log_offset / 512)} conv=notrunc,fsync")
     boot_id = machine.succeed("cat /proc/sys/kernel/random/boot_id").strip()
     journal_boot_id = boot_id.replace("-", "")
     machine.succeed("cp /data/system/boot-logs/slot-A.initrd.log /data/system/first-attempt.log")
@@ -142,6 +173,10 @@ in pkgs.testers.runNixOSTest {
     machine.crash()
     machine.start(allow_reboot=True)
     healthy()
+    machine.wait_until_succeeds("journalctl -q -t nabos-uboot NABOS_SLOT=B NABOS_ATTEMPT=1 -o cat | grep -Fx 'Initrd load failed'")
+    machine.succeed("journalctl -q -t nabos-uboot NABOS_SLOT=B NABOS_ATTEMPT=2 -o cat | grep -Fx 'Artifacts ready'")
+    machine.succeed("systemctl start nabos-boot-log.service")
+    assert machine.succeed("journalctl -q -t nabos-uboot NABOS_SLOT=B NABOS_ATTEMPT=1 -o cat | wc -l").strip() == "1"
     machine.succeed(f"grep -q boot_id={boot_id} /data/system/first-attempt.log; grep -q initrd-marker /data/system/first-attempt.log")
     machine.succeed(f"journalctl --boot={journal_boot_id} --no-pager | grep -q runtime-marker")
     machine.succeed("touch /data/system/fail-next; sync -f /data")

@@ -80,6 +80,8 @@ for field in 'uid 0' 'gid 0' 'mode 0100644'; do
 done
 debugfs -R 'cat /usr/share/nabos/ca.cert.pem' "$work/images/rootfs.ext4" 2>/dev/null | cmp - "$work/public-ca.pem"
 truncate -s "$NABOS_DATA_SIZE" "$work/images/data.ext4"
+printf '%s' "$NABOS_BOOT_LOG_MAGIC" > "$work/images/boot-log.bin"
+truncate -s "$NABOS_BOOT_LOG_SIZE" "$work/images/boot-log.bin"
 # Expanded by the child shell, with paths passed as positional arguments.
 # shellcheck disable=SC2016
 fakeroot bash -c 'chown -R 0:0 "$1"; exec mkfs.ext4 -q -F -L nabos-data -d "$1" "$2"' \
@@ -91,6 +93,7 @@ SECONDS=0
 ln "$work/images/rootfs.ext4" "$work/images/boot.vfat" "$work/bundle/"
 install -m755 "$repo/image/rauc-hook.sh" "$work/bundle/rauc-hook.sh"
 install -m644 "$repo/image/layout.sh" "$work/bundle/layout.sh"
+install -m644 "$repo/image/boot-log.sh" "$work/bundle/boot-log.sh"
 compatible=$(jq -er --arg target "$target" '.targets[$target].compatible' "$repo/image/sources.lock.json")
 sed -e "s/@COMPATIBLE@/$compatible/g" -e "s/@VERSION@/$version/g" \
   "$repo/image/manifest.raucm.in" > "$work/bundle/manifest.raucm"

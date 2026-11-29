@@ -1,6 +1,7 @@
 package image
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"fmt"
 	"io"
@@ -35,6 +36,9 @@ func newRecoveryFixture(t *testing.T) recoveryFixture {
 	write(t, filepath.Join(f.dir, "sys/mmcblk0/queue/logical_block_size"), "512\n")
 	table := "label: dos\nlabel-id: 0x12345678\ndevice: " + f.disk + "\nunit: sectors\nsector-size: 512\n\n"
 	write(t, f.disk, "fixture disk; never a host device\n")
+	if err := os.Truncate(f.disk, 4*MiB); err != nil {
+		t.Fatal(err)
+	}
 	for n, g := range [][2]int{{8192, 524288}, {1056768, 12582912}, {13639680, 12582912}, {26222592, 2097152}} {
 		part := fmt.Sprintf("mmcblk0p%d", n+1)
 		sys := filepath.Join(f.dir, "sys", part)
@@ -59,6 +63,7 @@ func newRecoveryFixture(t *testing.T) recoveryFixture {
 	// device, loop device, host mount, or host environment writer is ever used.
 	library := strings.ReplaceAll(read(t, filepath.Join(repo, "nix/runtime/recovery.sh")), "/bin/nabos-recovery-led", filepath.Join(f.dir, "bin/nabos-recovery-led"))
 	write(t, f.library, `. "`+filepath.Join(imageDir, "layout.sh")+`"
+. "`+filepath.Join(imageDir, "boot-log.sh")+`"
 `+library+`
 RECOVERY_DISK="$FIXTURE/mmcblk0"
 RECOVERY_SYS="$FIXTURE/sys"
@@ -281,6 +286,51 @@ func TestRecoveryGeometry(t *testing.T) {
 			t.Fatal(r.stderr)
 		}
 	})
+}
+
+func TestRecoveryBootHistory(t *testing.T) {
+	for _, scenario := range []string{"owned", "foreign-format", "interrupted-wipe"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := newRecoveryFixture(t)
+			const start, end = 3 * MiB, 4 * MiB
+			disk := append([]byte(read(t, f.disk)), 0xc7)
+			disk[start-1], disk[start+512], disk[end-1] = 0xb3, 0x71, 0x72
+			copy(disk[start:], "NABOS_BOOT_LOG_V1")
+			if scenario == "foreign-format" {
+				disk[start+511] = 1 // Correct prefix, different ownership sector.
+			}
+			if err := os.WriteFile(f.disk, disk, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if scenario == "interrupted-wipe" {
+				// A device can acknowledge the write without persisting all sectors.
+				path := filepath.Join(f.fake.bin, "dd")
+				if err := os.WriteFile(path, []byte("#!/bin/sh\nif [ \"$1\" = if=/dev/zero ]; then exit 0; fi\nexec "+must(exec.LookPath("dd"))+" \"$@\"\n"), 0755); err != nil {
+					t.Fatal(err)
+				}
+				if r := f.reset(t); r.code == 0 || f.env(t)["NABOS_RESET_SLOT"] != "A" || recoveryCalled(f.fake.calls(t), "fw_setenv") {
+					t.Fatal("unverified wipe consumed reset authorization", r)
+				}
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			result := f.reset(t)
+			if result.code != 0 {
+				t.Fatal(result.stderr)
+			}
+			if scenario == "foreign-format" {
+				if !strings.Contains(result.stderr, "preserving") {
+					t.Fatal("missing diagnostic for foreign record area", result.stderr)
+				}
+			} else {
+				clear(disk[start+512 : end])
+			}
+			if !bytes.Equal([]byte(read(t, f.disk)), disk) {
+				t.Fatal("unexpected raw disk contents after reset")
+			}
+		})
+	}
 }
 
 func TestRecoveryFailureAndResumption(t *testing.T) {
