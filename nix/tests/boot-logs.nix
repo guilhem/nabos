@@ -48,7 +48,8 @@ let
   '';
 in pkgs.testers.runNixOSTest {
   name = "nabos-boot-logs";
-  globalTimeout = 240;
+  # The test boots four times and also runs on hosts without KVM.
+  globalTimeout = 480;
   nodes.machine = { config, lib, modulesPath, ... }: {
     imports = [
       ../diagnostics.nix
