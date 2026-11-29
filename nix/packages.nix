@@ -8,6 +8,7 @@ let
   };
   sourceVersion = name: builtins.substring 0 12 lock.sources.${name}.commit;
   native = pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform;
+  profiles = import ./board-profiles.nix;
 
   ubootRecoverySources = ''
     cp ${../image/boot/nabos-recovery.c} cmd/nabos-recovery.c
@@ -15,6 +16,10 @@ let
     cp ${../image/boot/nabos-recovery-test.c} cmd/nabos-recovery-test.c
     cp ${../image/boot/ws2812-encode.h} cmd/ws2812-encode.h
     cp ${../image/boot/nabos-sandbox.c} cmd/nabos-sandbox.c
+    cat > cmd/nabos-board-gpio.h <<'EOF'
+    #define NABOS_GPIO_TAGTAGTAG ${toString profiles.tagtagtag.button}
+    #define NABOS_GPIO_MAKERFAIRE2018 ${toString profiles.makerfaire2018.button}
+    EOF
   '';
   ubootRecoveryCheck = ''
     ${pkgs.buildPackages.stdenv.cc}/bin/cc -std=c11 -Wall -Wextra -Werror \

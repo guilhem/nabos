@@ -3,7 +3,7 @@
 // .#uboot-sandbox package (NABOS_UBOOT_SANDBOX), installed under bin/.
 // NABOS_SOURCES optionally supplies standalone sound/U-Boot sources.
 // Artifact tests supply NABOS_IMAGE_BOOT, NABOS_IMAGE_ENV, NABOS_IMAGE_TARGET,
-// NABOS_IMAGE_OVERLAYS and NABOS_VENDOR_DTBS; missing explicit inputs fail.
+// NABOS_IMAGE_PROFILES and NABOS_VENDOR_DTBS; missing explicit inputs fail.
 package image
 
 import (
@@ -143,7 +143,7 @@ func (f fakeCommands) calls(t *testing.T) []string {
 }
 
 func actualImage() bool {
-	for _, key := range []string{"NABOS_IMAGE_BOOT", "NABOS_IMAGE_ENV", "NABOS_IMAGE_TARGET", "NABOS_IMAGE_OVERLAYS", "NABOS_IMAGE_DISK"} {
+	for _, key := range []string{"NABOS_IMAGE_BOOT", "NABOS_IMAGE_ENV", "NABOS_IMAGE_TARGET", "NABOS_IMAGE_PROFILES", "NABOS_IMAGE_DISK"} {
 		if _, set := os.LookupEnv(key); set {
 			return true
 		}
@@ -153,7 +153,7 @@ func actualImage() bool {
 
 func checkImageInputs(t *testing.T) {
 	t.Helper()
-	for _, key := range []string{"NABOS_IMAGE_BOOT", "NABOS_IMAGE_ENV", "NABOS_IMAGE_OVERLAYS", "NABOS_IMAGE_DISK", "NABOS_VENDOR_DTBS"} {
+	for _, key := range []string{"NABOS_IMAGE_BOOT", "NABOS_IMAGE_ENV", "NABOS_IMAGE_PROFILES", "NABOS_IMAGE_DISK", "NABOS_VENDOR_DTBS"} {
 		if path, set := os.LookupEnv(key); set {
 			if path == "" {
 				t.Fatalf("%s is explicitly empty", key)
@@ -182,7 +182,7 @@ func checkImageInputs(t *testing.T) {
 	if !ok {
 		t.Fatalf("unknown NABOS_IMAGE_TARGET %q", target)
 	}
-	for _, key := range []string{"NABOS_IMAGE_BOOT", "NABOS_IMAGE_ENV", "NABOS_IMAGE_OVERLAYS", "NABOS_VENDOR_DTBS", "NABOS_UBOOT_SANDBOX"} {
+	for _, key := range []string{"NABOS_IMAGE_BOOT", "NABOS_IMAGE_ENV", "NABOS_IMAGE_PROFILES", "NABOS_VENDOR_DTBS", "NABOS_UBOOT_SANDBOX"} {
 		if os.Getenv(key) == "" {
 			t.Fatalf("actual image requires %s", key)
 		}
@@ -191,7 +191,9 @@ func checkImageInputs(t *testing.T) {
 		filepath.Join(os.Getenv("NABOS_IMAGE_BOOT"), "boot.scr"),
 		filepath.Join(os.Getenv("NABOS_IMAGE_BOOT"), "boot.env"),
 		filepath.Join(vendorDTBs, dtb),
-		filepath.Join(os.Getenv("NABOS_IMAGE_OVERLAYS"), "tagtagtag-sound.dtbo"),
+		filepath.Join(os.Getenv("NABOS_IMAGE_PROFILES"), "tagtagtag", "dtb"),
+		filepath.Join(os.Getenv("NABOS_IMAGE_PROFILES"), "makerfaire2018", "dtb"),
+		filepath.Join(os.Getenv("NABOS_IMAGE_PROFILES"), "unselected", "dtb"),
 	} {
 		if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
 			t.Fatalf("actual image file missing: %s (%v)", path, err)
@@ -202,7 +204,7 @@ func checkImageInputs(t *testing.T) {
 func TestActualImageInputs(t *testing.T) { checkImageInputs(t) }
 
 func TestRequiredImageInputsRejectMissingPaths(t *testing.T) {
-	for _, key := range []string{"NABOS_IMAGE_BOOT", "NABOS_IMAGE_ENV", "NABOS_IMAGE_OVERLAYS", "NABOS_IMAGE_DISK", "NABOS_VENDOR_DTBS", "NABOS_UBOOT_SANDBOX"} {
+	for _, key := range []string{"NABOS_IMAGE_BOOT", "NABOS_IMAGE_ENV", "NABOS_IMAGE_PROFILES", "NABOS_IMAGE_DISK", "NABOS_VENDOR_DTBS", "NABOS_UBOOT_SANDBOX"} {
 		t.Run(key, func(t *testing.T) {
 			cmd := exec.Command(os.Args[0], "-test.run=^TestActualImageInputs$")
 			for _, value := range os.Environ() {

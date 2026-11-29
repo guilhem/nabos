@@ -23,8 +23,8 @@ blinking red indicates a recovery failure.
 Factory reset formats **only p4, the shared `/data` partition**. It deletes
 Wi-Fi profiles, accounts, authentication tokens, SSH authorization and host
 keys, preferences, ear calibration, downloaded or uploaded media, update status,
-and logs, including hidden files. It retains the preferred system version and
-both system partitions. Formatting is a logical reset, not a secure overwrite
+and logs, including hidden files. It retains the board profile, the preferred
+system version and both system partitions. Formatting is a logical reset, not a secure overwrite
 of every physical flash cell.
 
 The normal boot creates fresh persistent defaults and a new machine ID.

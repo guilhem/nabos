@@ -365,6 +365,7 @@ mod tests {
                 simulate,
                 gpio_chip: "/unused".into(),
                 button_gpio: 17,
+                ear_enable_gpio: None,
                 led_sysfs: self.0.to_str().unwrap().into(),
                 led_brightness: 200,
             }
@@ -559,6 +560,7 @@ mod tests {
                 ears: crate::hw::ears::Ears::open(
                     !ear_failure,
                     "/nonexistent-nabos-test-gpio",
+                    None,
                     events,
                 ),
                 rfid: None,

@@ -9,51 +9,61 @@ import (
 	"testing"
 )
 
-// Check resolved phandles in the shipped overlay; compile provided sources
-// only for standalone tests.
+// Check the DTBs used at handoff. Standalone tests exercise the same
+// TagTagTag assertions against its pinned overlay and a minimal base tree.
 func TestVolumeOverlay(t *testing.T) {
 	checkImageInputs(t)
-	overlay := filepath.Join(os.Getenv("NABOS_IMAGE_OVERLAYS"), "tagtagtag-sound.dtbo")
-	tools := []string{"fdtoverlay", "fdtget"}
-	if os.Getenv("NABOS_IMAGE_OVERLAYS") == "" {
-		tools = append(tools, "cpp", "dtc")
+	if profiles := os.Getenv("NABOS_IMAGE_PROFILES"); profiles != "" {
+		base := filepath.Join(vendorDTBs, dtbs[os.Getenv("NABOS_IMAGE_TARGET")])
+		checkVolumeTree(t, base, filepath.Join(profiles, "tagtagtag", "dtb"))
+		for _, profile := range []string{"unselected", "makerfaire2018"} {
+			t.Run(profile, func(t *testing.T) {
+				tree := filepath.Join(profiles, profile, "dtb")
+				get := func(node, prop string) string {
+					return strings.TrimSpace(run(t, "", "fdtget", "-t", "s", tree, node, prop))
+				}
+				if status := get(get("/__symbols__", "i2c1"), "status"); status != "disabled" {
+					t.Fatalf("GPIO2 I2C controller is %q", status)
+				}
+				sound := get("/__symbols__", "sound")
+				status := get(sound, "status")
+				switch profile {
+				case "unselected":
+					if status != "disabled" {
+						t.Fatalf("unselected sound status is %q", status)
+					}
+				case "makerfaire2018":
+					if status != "okay" || get(sound, "compatible") != "hifiberry,hifiberry-dac" {
+						t.Fatalf("wrong Maker Faire audio card at %s", sound)
+					}
+				}
+			})
+		}
+		return
 	}
-	for _, tool := range tools {
+	for _, tool := range []string{"fdtoverlay", "fdtget", "cpp", "dtc"} {
 		if _, err := exec.LookPath(tool); err != nil {
-			if actualImage() {
-				t.Fatal(err)
-			}
 			t.Skipf("%s unavailable", tool)
 		}
 	}
-	if os.Getenv("NABOS_IMAGE_OVERLAYS") == "" {
-		dts := find(filepath.Join(sources, "sound"), "tagtagtag-sound-overlay.dts")
-		if len(dts) != 1 {
-			if actualImage() {
-				t.Fatalf("expected one sound overlay source, got %v", dts)
-			}
-			t.Skip("sound source unavailable (set NABOS_SOURCES)")
-		}
-		tmp := t.TempDir()
-		overlay = filepath.Join(tmp, "sound.dtbo")
-		preprocessed := run(t, "", "cpp", "-nostdinc", "-undef", "-D__DTS__", "-x", "assembler-with-cpp", "-P", dts[0])
-		run(t, preprocessed, "dtc", "-@", "-I", "dts", "-O", "dtb", "-o", overlay, "-")
-		// Keep the resolved-tree assertions runnable without vendor DTB downloads.
-		base := filepath.Join(tmp, "fixture.dtb")
-		resolved := filepath.Join(tmp, "fixture-sound.dtb")
-		run(t, baseDTS, "dtc", "-@", "-I", "dts", "-O", "dtb", "-o", base, "-")
-		run(t, "", "fdtoverlay", "-i", base, "-o", resolved, overlay)
-		checkVolumeTree(t, base, resolved)
+	dts := find(filepath.Join(sources, "sound"), "tagtagtag-sound-overlay.dts")
+	if len(dts) != 1 {
+		t.Skip("sound source unavailable (set NABOS_SOURCES)")
 	}
-	targets := []string{"zero-armv6", "zero2-arm64"}
-	if target := os.Getenv("NABOS_IMAGE_TARGET"); target != "" {
-		targets = []string{target}
-	}
-	for _, target := range targets {
+	tmp := t.TempDir()
+	overlay := filepath.Join(tmp, "sound.dtbo")
+	preprocessed := run(t, "", "cpp", "-nostdinc", "-undef", "-D__DTS__", "-x", "assembler-with-cpp", "-P", dts[0])
+	run(t, preprocessed, "dtc", "-@", "-I", "dts", "-O", "dtb", "-o", overlay, "-")
+	base := filepath.Join(tmp, "fixture.dtb")
+	resolved := filepath.Join(tmp, "fixture-sound.dtb")
+	run(t, baseDTS, "dtc", "-@", "-I", "dts", "-O", "dtb", "-o", base, "-")
+	run(t, "", "fdtoverlay", "-i", base, "-o", resolved, overlay)
+	checkVolumeTree(t, base, resolved)
+	for target, dtb := range dtbs {
 		t.Run(target, func(t *testing.T) {
-			base := filepath.Join(vendorDTBs, dtbs[target])
+			base := filepath.Join(vendorDTBs, dtb)
 			if _, err := os.Stat(base); err != nil {
-				if os.Getenv("NABOS_IMAGE_TARGET") == target || os.Getenv("NABOS_VENDOR_DTBS") != "" {
+				if os.Getenv("NABOS_VENDOR_DTBS") != "" {
 					t.Fatal(err)
 				}
 				t.Skipf("vendor DTB unavailable: %s", base)

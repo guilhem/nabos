@@ -377,6 +377,22 @@ pre{overflow:auto;font-size:.85em}code,td{overflow-wrap:anywhere}article+article
 
 {{define "clock"}}{{if eq . "ntp"}}synchronisée par Internet{{else if eq . "manual"}}réglée à la main{{else if eq . "restored"}}approximative (dernière heure connue, sans Internet) : sommeil et réveil actifs, heure non annoncée{{else}}inconnue : programmation suspendue{{end}}{{end}}
 
+{{define "wifi-board"}}{{template "top" .}}
+<section><p>Les cartes TagTagTag des campagnes Ulule 2019 et 2021 ont des micros intégrés. Le prototype distribué à la Maker Faire 2018 n’a ni micro ni lecteur RFID.</p>
+<p>Après le redémarrage, reconnectez-vous au hotspot du lapin pour configurer le Wi-Fi. Pour changer de modèle ensuite, vous devrez réécrire l’image sur la carte SD.</p>
+<form method="post" action="{{$.URL "/wifi/board"}}">
+<label>Modèle de carte <select name="profile" required>
+<option value="" disabled selected>Choisir un modèle</option>
+<option value="tagtagtag">TagTagTag 2019 / 2021</option>
+<option value="makerfaire2018">Prototype Maker Faire 2018</option>
+</select></label>
+<div class="form-actions"><button>Enregistrer et redémarrer</button></div></form></section>
+{{template "bottom" .}}{{end}}
+
+{{define "wifi-board-reboot"}}{{template "top" .}}
+<section><p>Le modèle de carte est enregistré. Après le redémarrage, reconnectez-vous au hotspot du lapin et ouvrez <a href="http://10.41.0.1/wifi">10.41.0.1/wifi</a> pour configurer le Wi-Fi.</p></section>
+{{template "bottom" .}}{{end}}
+
 {{define "wifi"}}{{template "top" .}}
 {{if .Data.Unavailable}}<section><p role="alert">La configuration Wi-Fi est temporairement indisponible. Rechargez la page lorsque le cœur du lapin est prêt.</p></section>
 {{else}}{{$s := .Data.Snapshot}}

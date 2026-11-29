@@ -39,9 +39,20 @@ func installCheckFixture(t *testing.T) (string, string, fakeCommands) {
 	path := filepath.Join(dir, "hook.sh")
 	write(t, path, hook)
 	fake := newFakes(t, dir, map[string]string{
-		"findmnt":     `printf '%s\n' "${MOUNT_SOURCE:-/dev/mmcblk0p4 ext4}"`,
-		"fw_setenv":   `test "${ENV_WRITE_FAIL:-0}" != 1 || exit 42; test "${ENV_WRITE_WARNING:-0}" != 1 || echo "fsync failed on SD environment" >&2; awk '$1 == "NABOS_ROLLBACK_SLOT" {print $2}' "$2" > ` + filepath.Join(dir, "environment"),
-		"fw_printenv": `test "${ENV_READ_FAIL:-0}" != 1 || exit 42; test "${ENV_READ_VALUE:-}" = "" || { echo "$ENV_READ_VALUE"; exit; }; cat ` + filepath.Join(dir, "environment"),
+		"findmnt": `printf '%s\n' "${MOUNT_SOURCE:-/dev/mmcblk0p4 ext4}"`,
+		"fw_setenv": `test "${ENV_WRITE_FAIL:-0}" != 1 || exit 42
+test "${ENV_WRITE_WARNING:-0}" != 1 || echo "fsync failed on SD environment" >&2
+cp "$2" ` + filepath.Join(dir, "environment"),
+		"fw_printenv": `test "${ENV_READ_FAIL:-0}" != 1 || exit 42
+if [ "$#" = 0 ]; then
+    if [ "${ENV_PROFILE+x}" ]; then printf 'NABOS_BOARD_PROFILE=%s\n' "$ENV_PROFILE"; fi
+    exit 0
+fi
+test "${ENV_READ_VALUE:-}" = "" || { echo "$ENV_READ_VALUE"; exit; }
+case $2 in
+NABOS_BOARD_PROFILE) if [ "${ENV_PROFILE+x}" ]; then echo "$ENV_PROFILE"; exit; fi ;;
+esac
+awk -v key="$2" '$1 == key {print $2}' ` + filepath.Join(dir, "environment"),
 	})
 	return dir, path, fake
 }
@@ -183,13 +194,45 @@ func TestRaucRecordsRunningSlotOnlyAfterValidation(t *testing.T) {
 				t.Fatalf("exit %d: %s", r.code, r.stderr)
 			}
 			if tc.success {
-				want := tc.name + "\n"
+				want := "NABOS_ROLLBACK_SLOT " + tc.name + "\nnabos_recovery_action\nNABOS_BOARD_PROFILE tagtagtag\n"
 				if got := read(t, filepath.Join(dir, "environment")); got != want {
 					t.Fatalf("history %q, want %q", got, want)
 				}
 				if _, err := os.Stat(filepath.Join(dir, "data/rauc")); !os.IsNotExist(err) {
 					t.Fatal("image trust must not require persistent trust")
 				}
+			}
+		})
+	}
+}
+
+func TestRaucBoardProfileMustMatchRunningSystem(t *testing.T) {
+	const target = "nabos-native-rauc-zero-armv6"
+	for _, tc := range []struct {
+		name, compatible, profile string
+		accepted                  bool
+	}{
+		{"makerfaire2018 accepts universal update", target + "-makerfaire2018", "makerfaire2018", true},
+		{"existing TagTagTag", target, "tagtagtag", true},
+		{"crossed profiles", target, "makerfaire2018", false},
+		{"unselected", target, "unselected", false},
+		{"empty profile", target, "", false},
+		{"prototype with modern profile", target + "-makerfaire2018", "tagtagtag", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, hook, fake := installCheckFixture(t)
+			env := fake.env("RAUC_SYSTEM_COMPATIBLE="+tc.compatible, "RAUC_MF_COMPATIBLE="+target, "ENV_PROFILE="+tc.profile)
+			r := execute(t, "", env, "sh", hook, "install-check")
+			if (r.code == 0) != tc.accepted {
+				t.Fatalf("exit %d: %s", r.code, r.stderr)
+			}
+			path := filepath.Join(dir, "environment")
+			if tc.accepted {
+				if got := read(t, path); got != "NABOS_ROLLBACK_SLOT A\nnabos_recovery_action\n" {
+					t.Fatalf("existing profile was overwritten: %q", got)
+				}
+			} else if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Fatal("rejected installation changed environment", err)
 			}
 		})
 	}

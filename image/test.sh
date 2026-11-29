@@ -26,6 +26,7 @@ with open(disk, 'rb') as f:
         assert (entry[4] * 512, entry[5] * 512, entry[2]) == (start * mib, size * mib, kind), entry
     f.seek(mib)
     environment = f.read(0x10000)
+    assert b'NABOS_BOARD_PROFILE=unselected' in environment[5:].split(b'\0'), 'incorrect factory board profile'
     f.seek(2 * mib)
     assert f.read(0x10000) == environment, 'redundant environment differs'
     for start, path in [(4 * mib, boot), (260 * mib, boot), (516 * mib, rootfs), (12804 * mib, data)]:
@@ -35,11 +36,14 @@ with open(disk, 'rb') as f:
                 assert f.read(len(chunk)) == chunk, f'SD content differs from {path}'
 PY
 e2fsck -fn "$rootfs"
-debugfs -R 'cat /boot/init' "$rootfs" 2>/dev/null | grep -Eq '^nabos_init=/nix/store/.+/init$'
 debugfs -R 'cat /boot/boot.scr' "$rootfs" 2>/dev/null | tail -c +73 | cmp - "$repo/image/boot/slot.cmd"
-debugfs -R 'stat /boot/initrd' "$rootfs" 2>/dev/null | grep -Eq 'Size: [1-9][0-9]+'
-debugfs -R "dump /boot/initrd $work/initrd" "$rootfs" 2>/dev/null
-python3 "$repo/image/test-initrd.py" "$work/initrd"
+for profile in unselected tagtagtag makerfaire2018; do
+  dir=/boot/profiles/$profile
+  debugfs -R "cat $dir/init" "$rootfs" 2>/dev/null | grep -Eq '^nabos_init=/nix/store/.+/init$'
+  debugfs -R "stat $dir/dtb" "$rootfs" 2>/dev/null | grep -Eq 'Size: [1-9][0-9]+'
+  debugfs -R "dump $dir/initrd \"$work/$profile-initrd\"" "$rootfs" 2>/dev/null
+  python3 "$repo/image/test-initrd.py" "$work/$profile-initrd"
+done
 debugfs -R 'stat /nix/store' "$rootfs" 2>/dev/null | grep -Eq 'User:[[:space:]]+0[[:space:]]+Group:[[:space:]]+0'
 mdir -i "$boot" ::/boot.scr >/dev/null
 mdir -i "$boot" ::/recovery/kernel >/dev/null

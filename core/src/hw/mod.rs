@@ -223,7 +223,9 @@ impl Hw {
                 .ok()?;
             Some(Rfid { kind, tx: wtx })
         };
-        let (rfid, model) = if sim {
+        let (rfid, model) = if cfg.ear_enable_gpio.is_some() {
+            (None, "2018")
+        } else if sim {
             (None, "simulated")
         } else {
             match rfid::Reader::open() {
@@ -271,6 +273,25 @@ impl Hw {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn makerfaire2018_reports_its_model_and_no_reader() {
+        let cfg = Config {
+            simulate: true,
+            gpio_chip: "/unused".into(),
+            button_gpio: 2,
+            ear_enable_gpio: Some([6, 5]),
+            led_sysfs: "/unused".into(),
+            led_brightness: 200,
+        };
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let ears = ears::Ears::open(true, &cfg.gpio_chip, cfg.ear_enable_gpio, tx.clone());
+        let (model, simulated, _, _, _, button, reader, _, _) =
+            Hw::open(&cfg, tx, None, ears).status();
+        assert_eq!(model, "2018");
+        assert!(simulated && button);
+        assert_eq!(reader, "none");
+    }
 
     #[test]
     fn tag_data_roundtrip() {

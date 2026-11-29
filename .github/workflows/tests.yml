@@ -49,7 +49,7 @@ jobs:
           paths=$(nix --extra-experimental-features 'nix-command flakes' eval --impure --json --expr '
             ((builtins.getFlake ("git+file://" + toString ./.)).lib.mkImage {
               buildSystem = "x86_64-linux"; target = "zero-armv6";
-            }).system.config.systemd.services.nab-hardware.serviceConfig.ReadWritePaths
+            }).system.config.specialisation.tagtagtag.configuration.systemd.services.nab-hardware.serviceConfig.ReadWritePaths
           ' | jq -er 'select(length > 0) | join(" ")')
           recovered=$(sudo systemd-run --wait --pipe --collect \
             -p ProtectSystem=strict -p CapabilityBoundingSet= -p "ReadWritePaths=$paths" \

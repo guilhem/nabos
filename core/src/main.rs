@@ -31,6 +31,7 @@ pub struct Config {
     pub simulate: bool,
     pub gpio_chip: String,
     pub button_gpio: u32,
+    pub ear_enable_gpio: Option<[u32; 2]>,
     pub led_sysfs: String,
     pub led_brightness: u8,
 }
@@ -52,15 +53,39 @@ fn env_parse<T: std::str::FromStr>(name: &str, default: T) -> T {
     }
 }
 
+fn required_gpio(name: &str) -> Result<u32, String> {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| format!("missing or invalid {name}"))
+}
+
 impl Config {
-    fn from_env(simulate: bool) -> Config {
-        Config {
+    fn from_env(simulate: bool) -> Result<Self, String> {
+        let profile = env_or("NABOS_BOARD_PROFILE", "tagtagtag");
+        let (button_gpio, ear_enable_gpio) = match profile.as_str() {
+            "tagtagtag" => (env_parse("NABOS_BUTTON_GPIO", 17), None),
+            "makerfaire2018" => {
+                let button = required_gpio("NABOS_BUTTON_GPIO")?;
+                let enables = [
+                    required_gpio("NABOS_EAR_ENABLE_GPIO_LEFT")?,
+                    required_gpio("NABOS_EAR_ENABLE_GPIO_RIGHT")?,
+                ];
+                if !hw::ears::valid_enable_lines(enables, button) {
+                    return Err("conflicting ear enable GPIO lines".into());
+                }
+                (button, Some(enables))
+            }
+            _ => return Err(format!("invalid NABOS_BOARD_PROFILE={profile}")),
+        };
+        Ok(Self {
             simulate,
             gpio_chip: env_or("NABOS_GPIO_CHIP", "/dev/gpiochip0"),
-            button_gpio: env_parse("NABOS_BUTTON_GPIO", 17),
+            button_gpio,
+            ear_enable_gpio,
             led_sysfs: env_or("NABOS_LED_SYSFS", "/sys/class/leds"),
             led_brightness: env_parse("NABOS_LED_BRIGHTNESS", 200),
-        }
+        })
     }
 }
 
@@ -95,6 +120,7 @@ fn main() {
         _ => 2,
     };
     LOG_LEVEL.store(level, Ordering::Relaxed);
+    let cfg = Config::from_env(args.iter().any(|a| a == "--simulate"));
     if args.iter().any(|a| a == "--stop-hardware") {
         if args.len() != 1 {
             error!("--stop-hardware must be used alone");
@@ -102,20 +128,31 @@ fn main() {
         }
         // Cut motor drive before any LED sysfs operation can block. Always
         // attempt both devices, without initializing D-Bus or the RFID reader.
-        let ears = hw::ears::stop_all(&env_or("NABOS_GPIO_CHIP", "/dev/gpiochip0"));
+        let enables = cfg.as_ref().ok().and_then(|cfg| cfg.ear_enable_gpio);
+        let ears = hw::ears::stop_all(&env_or("NABOS_GPIO_CHIP", "/dev/gpiochip0"), enables);
         let leds = hw::leds::stop_all(&env_or("NABOS_LED_SYSFS", "/sys/class/leds"));
+        let profile_missing = env_or("NABOS_BOARD_PROFILE", "").is_empty();
+        if profile_missing {
+            error!("NABOS_BOARD_PROFILE is required to confirm motor shutdown");
+        }
+        if let Err(e) = &cfg {
+            error!("hardware configuration: {e}");
+        }
         if let Err(e) = &ears {
             error!("cannot turn ear motors off: {e}");
         }
         if let Err(e) = &leds {
             error!("cannot turn LEDs off: {e}");
         }
-        if ears.is_err() || leds.is_err() {
+        if profile_missing || cfg.is_err() || ears.is_err() || leds.is_err() {
             std::process::exit(1);
         }
         return;
     }
-    let cfg = Config::from_env(args.iter().any(|a| a == "--simulate"));
+    let cfg = cfg.unwrap_or_else(|e| {
+        error!("hardware configuration: {e}");
+        std::process::exit(2);
+    });
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -124,7 +161,12 @@ fn main() {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         // Own the motor outputs low before D-Bus, LED or reader initialization
         // can block. Only bus::run starts calibration after systemd's barrier.
-        let ears = hw::ears::Ears::open(cfg.simulate, &cfg.gpio_chip, tx.clone());
+        let ears = hw::ears::Ears::open(
+            cfg.simulate,
+            &cfg.gpio_chip,
+            cfg.ear_enable_gpio,
+            tx.clone(),
+        );
         let device = match device::Device::open(cfg.simulate).await {
             Ok(device) => device,
             Err(e) => {

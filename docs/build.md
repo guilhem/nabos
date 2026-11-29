@@ -5,19 +5,22 @@ entrées Nixpkgs et nixos-hardware ; `nix/` décrit les paquets, le système et 
 payload. Aucun constructeur Raspberry Pi OS ni rpi-image-gen n’est maintenu.
 ## Installation and boot compatibility
 
-This boot format requires a **fresh flash** on both Raspberry Pi Zero W and Zero 2 W.
-Back up any required user data before reinstalling: flashing replaces the card contents.
-Existing Debian and NixOS installations cannot migrate through a bundle. Systems and
-bundles use the exact identifiers `nabos-native-rauc-zero-armv6` and
-`nabos-native-rauc-zero2-arm64`; the signed install-check rejects older identifiers
-before writing slots or the environment. The public update certificate is embedded
+An existing native RAUC installation can update in place on either Pi. The update
+records its TagTagTag profile before replacing the boot partition. Older partition
+layouts require a fresh flash, which erases the card. Bundles use the architecture
+identifiers `nabos-native-rauc-zero-armv6` and `nabos-native-rauc-zero2-arm64`.
+The signed install-check also accepts the matching Maker Faire 2018 system
+identifier with the `-makerfaire2018` suffix. This keeps older TagTagTag-only
+bundles off the prototype. The public update certificate is embedded
 at `/usr/share/nabos/ca.cert.pem` in the immutable root, with no persistent-certificate
 migration. Private signing keys stay outside image derivations and artifacts.
 
 U-Boot's pinned, unmodified [RAUC bootmethod](https://docs.u-boot.org/en/v2026.07/develop/bootstd/rauc.html)
 selects partitions `2,2 3,3` on SD card 0. Each system filesystem includes its own
-`/boot/boot.scr`, kernel, initrd, DTB, overlays and NixOS boot metadata. The common
-FAT script handles platform setup and recovery, then launches only RAUC bootflows.
+`/boot/boot.scr` and kernel, plus an initrd, composed DTB and NixOS boot metadata
+for each profile. On a fresh image, the common FAT script starts the board
+picker directly from slot A. Once the user selects a board, U-Boot uses the
+persisted profile for recovery and dispatches through the native RAUC bootmethod.
 If control returns, it displays failure and reboots. There is no same-boot retry loop:
 a failing selected slot consumes attempts across reboots before the next slot is
 selected. All-zero counters restore three attempts through the native bootmethod.
@@ -42,12 +45,12 @@ that record once for `lib.mkImage` and passes it to the package recipes, image
 assembly and NixOS configuration. ARMv6 retains the Raspberry Pi platform
 definition, including its ARM1176 CPU and hard-float ABI.
 
-[`nix/hardware.nix`](../nix/hardware.nix) applies the vendor kernel, kernel
-guardrails, hardware modules, Device Tree overlays, firmware and udev rules.
-[`nix/system.nix`](../nix/system.nix) composes the appliance: accounts,
-services, persistence and update policy. Voice availability follows the LVA
-package selected for the board. Image assembly copies the same selected,
-overlaid DTB into the RAUC slot and recovery boot files.
+[`nix/board-profiles.nix`](../nix/board-profiles.nix) defines the rabbit wiring.
+[`nix/hardware.nix`](../nix/hardware.nix) describes the kernel and Device Tree
+overlays. [`nix/system.nix`](../nix/system.nix) configures services, persistence
+and updates. NixOS specialisations share the base appliance and choose the
+appropriate drivers and services. The independent recovery image uses the
+common Device Tree and the profile stored in the redundant U-Boot environment.
 
 `nix build .#checks.x86_64-linux.hardware-targets` evaluates both board
 configurations and checks their platform and appliance contracts without

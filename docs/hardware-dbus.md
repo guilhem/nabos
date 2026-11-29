@@ -84,14 +84,16 @@ watchdog. Calibration starts only after watchdog activation is confirmed.
 Systemd startup notification is separate from the D-Bus `Ready` property:
 `Status` reports ears as `initializing` and `Ready` stays false until required
 hardware initialization succeeds. The service requires the system bus socket
-and I²C bus 1; runtime files and `HOME` use `/run/nab-hardware` with a read-only
+and, on TagTagTag, I²C bus 1. Runtime files and `HOME` use `/run/nab-hardware` with a read-only
 root and `ProtectSystem=strict`.
 
 `SIGTERM` cuts ear drive while allowing an admitted indivisible NFC write to
 finish within 5 seconds. The watchdog uses `SIGKILL` with
 `KillMode=control-group`; after process exit, systemd runs
 `/usr/bin/nab-hardware --stop-hardware` with `TimeoutStopSec=6s` and restarts the
-service. This helper first requests motor GPIO outputs low directly, then
+service. The unit supplies the profile and GPIOs to the helper. The helper
+requests the motor GPIO outputs low directly, including the Maker Faire 2018
+bridge enables, then
 clears all five LED brightness attributes and waits for the controller sync.
 It attempts both devices and exits unsuccessfully if either fails, without
 D-Bus or NFC initialization. Closing GPIO file descriptors alone does not

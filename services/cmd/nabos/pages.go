@@ -109,6 +109,21 @@ func back(w http.ResponseWriter, r *http.Request, to string, err error, ok strin
 
 func (a *App) routes() http.Handler {
 	m := http.NewServeMux()
+	if a.env.BoardProfile == "unselected" {
+		m.HandleFunc("/setup", func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, web.Path(r, "/wifi"), http.StatusSeeOther)
+		})
+		m.HandleFunc("GET /wifi", a.wifiRoute(func(w http.ResponseWriter, r *http.Request) {
+			a.render(w, r, "wifi-board", "Carte du lapin", nil)
+		}))
+		m.HandleFunc("POST /wifi/board", a.wifiRoute(a.selectBoard))
+	} else {
+		a.applicationRoutes(m)
+	}
+	return a.proxy.Middleware(a.prefs.Middleware(a.auth.Middleware(m, "/setup", "/login", "/healthz", "/services/mastodon/callback", "/wifi", "/wifi/", "/wifi.js")))
+}
+
+func (a *App) applicationRoutes(m *http.ServeMux) {
 	m.HandleFunc("GET /healthz", a.healthz)
 	m.HandleFunc("GET /setup", func(w http.ResponseWriter, r *http.Request) {
 		if a.auth.Configured() {
@@ -202,7 +217,6 @@ func (a *App) routes() http.Handler {
 		}
 		back(w, r, "/sounds", err, "Son supprimé")
 	})
-	return a.proxy.Middleware(a.prefs.Middleware(a.auth.Middleware(m, "/setup", "/login", "/healthz", "/services/mastodon/callback", "/wifi", "/wifi/", "/wifi.js")))
 }
 
 func (a *App) renderSettings(w http.ResponseWriter, r *http.Request, messages map[string]any) {

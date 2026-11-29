@@ -387,25 +387,75 @@ impl Fsm {
 
 struct Gpio {
     motors: Request,
+    enable: Option<MotorEnable>,
     encoder: Request,
     lines: [u32; 2],
     input: u32,
     direction: i16,
 }
 
+struct MotorEnable {
+    request: Request,
+    gpio: u32,
+    active: bool,
+}
+
+impl MotorEnable {
+    fn open(chip: &str, gpio: u32) -> Result<Self, String> {
+        let enable = Self {
+            request: outputs(chip, &[gpio])?,
+            gpio,
+            active: false,
+        };
+        enable.check()?;
+        Ok(enable)
+    }
+
+    fn set(&mut self, active: bool) -> Result<(), String> {
+        self.request
+            .set_value(self.gpio, Value::from(active))
+            .map_err(|e| e.to_string())?;
+        self.active = active;
+        self.check()
+    }
+
+    fn check(&self) -> Result<(), String> {
+        let value = self.request.value(self.gpio).map_err(|e| e.to_string())?;
+        if value != Value::from(self.active) {
+            return Err("ear-enable-readback".into());
+        }
+        Ok(())
+    }
+}
+
+impl Gpio {
+    fn off(&mut self) -> Result<(), String> {
+        let low = motor_values(&self.lines, 0);
+        let directions = self.motors.set_values(&low).map_err(|e| e.to_string());
+        // Drop the bridge enable even if setting the directions low failed.
+        let disable = self.enable.as_mut().map(|enable| enable.set(false));
+        directions?;
+        self.direction = 0;
+        verify(&self.motors, &low)?;
+        disable.unwrap_or(Ok(()))
+    }
+}
+
 impl Drop for Gpio {
     fn drop(&mut self) {
         // Also stop before releasing the requests if the worker unwinds.
-        let low = motor_values(&self.lines, 0);
-        let result = self
-            .motors
-            .set_values(&low)
-            .map_err(|e| e.to_string())
-            .and_then(|_| verify(&self.motors, &low));
-        if let Err(e) = result {
+        if let Err(e) = self.off() {
             error!("ear GPIO release: off unconfirmed: {e}");
         }
     }
+}
+
+pub fn valid_enable_lines(enables: [u32; 2], button: u32) -> bool {
+    enables[0] != enables[1]
+        && !enables.contains(&button)
+        && PINS.iter().all(|(encoder, directions)| {
+            !enables.contains(encoder) && directions.iter().all(|p| !enables.contains(p))
+        })
 }
 
 fn outputs(chip: &str, lines: &[u32]) -> Result<Request, String> {
@@ -438,12 +488,19 @@ fn verify(req: &Request, expected: &Values) -> Result<(), String> {
 }
 
 /// Direct recovery helper: no service, D-Bus, NFC or LED initialization.
-pub fn stop_all(chip: &str) -> Result<(), String> {
+pub fn stop_all(chip: &str, enable_gpios: Option<[u32; 2]>) -> Result<(), String> {
+    // With no worker, disable both bridges before taking over the directions.
+    let enables = enable_gpios.map(|gpios| gpios.map(|gpio| MotorEnable::open(chip, gpio)));
     let lines = [12, 11, 10, 9];
     let req = outputs(chip, &lines)?;
     let low = Values::from_offsets(&lines);
     req.set_values(&low).map_err(|e| e.to_string())?;
-    verify(&req, &low)
+    verify(&req, &low)?;
+    if let Some([left, right]) = enables {
+        left?;
+        right?;
+    }
+    Ok(())
 }
 
 enum Backend {
@@ -457,7 +514,7 @@ enum Backend {
 }
 
 impl Backend {
-    fn open(index: usize, sim: bool, chip: &str) -> Result<Self, String> {
+    fn open(index: usize, sim: bool, chip: &str, enable_gpio: Option<u32>) -> Result<Self, String> {
         if sim {
             return Ok(Self::Sim {
                 physical: 0,
@@ -467,8 +524,10 @@ impl Backend {
             });
         }
         let (input, lines) = PINS[index];
+        let enable = enable_gpio.map(|gpio| MotorEnable::open(chip, gpio));
         let motors = outputs(chip, &lines)?;
         verify(&motors, &motor_values(&lines, 0))?;
+        let enable = enable.transpose()?;
         let encoder = Request::builder()
             .on_chip(chip)
             .with_consumer("nab-hardware-ears")
@@ -480,6 +539,7 @@ impl Backend {
             .map_err(|e| e.to_string())?;
         Ok(Self::Gpio(Gpio {
             motors,
+            enable,
             encoder,
             lines,
             input,
@@ -493,11 +553,15 @@ impl Backend {
                 if direction != g.direction {
                     // A single ioctl updates the pair. Every change of direction
                     // passes through (0,0); never brake with (1,1).
-                    g.motors
-                        .set_values(&motor_values(&g.lines, 0))
-                        .map_err(|e| e.to_string())?;
+                    let low = motor_values(&g.lines, 0);
+                    g.motors.set_values(&low).map_err(|e| e.to_string())?;
                     g.direction = 0;
                     if direction != 0 {
+                        if let Some(enable) = g.enable.as_mut().filter(|enable| !enable.active) {
+                            // Keep the bridge enabled through normal braking and reversals.
+                            verify(&g.motors, &low)?;
+                            enable.set(true)?;
+                        }
                         g.motors
                             .set_values(&motor_values(&g.lines, direction))
                             .map_err(|e| e.to_string())?;
@@ -524,6 +588,9 @@ impl Backend {
         match self {
             Self::Gpio(g) => {
                 verify(&g.motors, &motor_values(&g.lines, g.direction))?;
+                if let Some(enable) = &g.enable {
+                    enable.check()?;
+                }
                 g.encoder
                     .value(g.input)
                     .map(|v| v == Value::Active)
@@ -536,13 +603,7 @@ impl Backend {
     /// Unconditionally write low even after an earlier GPIO write failed.
     fn off(&mut self) -> Result<(), String> {
         match self {
-            Self::Gpio(g) => {
-                g.motors
-                    .set_values(&motor_values(&g.lines, 0))
-                    .map_err(|e| e.to_string())?;
-                g.direction = 0;
-                verify(&g.motors, &motor_values(&g.lines, 0))
-            }
+            Self::Gpio(g) => g.off(),
             Self::Sim {
                 direction, next, ..
             } => {
@@ -627,7 +688,7 @@ pub struct Ear {
 }
 
 impl Ear {
-    fn open(index: usize, sim: bool, chip: &str, events: Tx) -> Self {
+    fn open(index: usize, sim: bool, chip: &str, enable_gpio: Option<u32>, events: Tx) -> Self {
         let shared = Arc::new(Mutex::new(Shared {
             pos: sim.then_some(0),
             status: if sim { "ok" } else { "off" },
@@ -645,7 +706,7 @@ impl Ear {
             control,
             thread: None,
         };
-        let backend = match Backend::open(index, sim, chip) {
+        let backend = match Backend::open(index, sim, chip, enable_gpio) {
             Ok(backend) => backend,
             Err(e) => {
                 warn!("ear {index} GPIO: {e}");
@@ -972,11 +1033,12 @@ pub struct Ears {
 }
 
 impl Ears {
-    pub fn open(sim: bool, chip: &str, events: Tx) -> Self {
+    pub fn open(sim: bool, chip: &str, enable_gpios: Option<[u32; 2]>, events: Tx) -> Self {
+        let [left, right] = enable_gpios.map_or([None, None], |gpios| gpios.map(Some));
         Self {
             ears: [
-                Ear::open(0, sim, chip, events.clone()),
-                Ear::open(1, sim, chip, events),
+                Ear::open(0, sim, chip, left, events.clone()),
+                Ear::open(1, sim, chip, right, events),
             ],
         }
     }
@@ -1393,7 +1455,7 @@ mod tests {
     #[tokio::test]
     async fn simulation_queue_cancellation_and_stop_while_moving() {
         let (tx, _) = tokio::sync::mpsc::unbounded_channel();
-        let ears = Ears::open(true, "unused", tx);
+        let ears = Ears::open(true, "unused", None, tx);
         assert_eq!(ears.snapshot(), (0, 0)); // D-Bus tests do not call start().
         assert_eq!(
             ears.positions(false, Cancel::default()).await,
@@ -1558,6 +1620,14 @@ mod worker_tests {
                 assert_eq!(values.get(lines[1]), Some(Value::from(direction < 0)));
                 assert_eq!(values.len(), 2);
             }
+        }
+    }
+
+    #[test]
+    fn ear_enable_lines_cannot_overlap_button_or_ear_wiring() {
+        assert!(valid_enable_lines([6, 5], 2));
+        for lines in [[6, 6], [2, 5], [6, 9], [11, 5], [6, 23], [24, 5]] {
+            assert!(!valid_enable_lines(lines, 2));
         }
     }
 }

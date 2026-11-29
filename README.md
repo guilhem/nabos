@@ -1,6 +1,6 @@
 # NabOS
 
-Logiciel libre pour les Nabaztag équipés d'une carte **TagTagTag 2019/2021** ou **NFC 2022**, avec Raspberry Pi Zero ou Zero 2.
+Open-source software for Nabaztag rabbits with a **TagTagTag 2019/2021** kit, including the optional **2022 NFC** reader, or the **Maker Faire 2018** prototype board. Both profiles use a Raspberry Pi Zero W or Zero 2 W. The 2018 kit fits the original Nabaztag and provides audio playback, ears, LEDs and the head button.
 
 [![Images](https://github.com/guilhem/nabos/actions/workflows/images.yml/badge.svg)](https://github.com/guilhem/nabos/actions/workflows/images.yml)
 
@@ -14,12 +14,12 @@ La qualification NixOS du démarrage, des pilotes et du rollback sur les deux ma
 
 1. Télécharger l'image `.img.xz` correspondant au matériel dans une [release qualifiée](https://github.com/guilhem/nabos/releases) : `zero-armv6` pour le Zero original, `zero2-arm64` pour le Zero 2.
 2. Vérifier `SHA256SUMS-zero-armv6` ou `SHA256SUMS-zero2-arm64` selon la cible, puis flasher une carte microSD de **16 Go minimum**.
-3. Démarrer le lapin, rejoindre son point d'accès Nabaztag et ouvrir `http://10.41.0.1`. Appuyer sur le bouton quand le formulaire le demande, puis configurer le Wi-Fi.
+3. Start the rabbit, join its Nabaztag hotspot and open `http://10.41.0.1`. On a fresh profile-enabled image, select the board fitted inside the rabbit. After it restarts, reconnect to its hotspot and press the head button when prompted to configure Wi-Fi.
 4. Ouvrir `http://nabaztag.local` et terminer la configuration de l'administration avec le bouton du lapin.
 
-Native RAUC boot requires a **fresh flash**, including for existing NixOS A/B cards.
-Back up your data first; reinstalling erases it. Older system and bundle formats are
-rejected. See [installation and boot compatibility](docs/build.md#installation-and-boot-compatibility).
+Existing native RAUC installations can update in place and keep their TagTagTag
+profile. Installations using an older partition layout need a fresh flash. Back up
+your data before reflashing. See [installation and boot compatibility](docs/build.md#installation-and-boot-compatibility).
 Local administration uses HTTP on your trusted network.
 
 ### Connexion SSH

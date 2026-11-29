@@ -3,13 +3,20 @@ let
   inherit (lib) mkForce mkIf;
   rootfs = ../image/rootfs;
   packages = nabosPackages;
-  hasVoice = packages.lva != null;
-  hasPiper = packages.piper != null;
-  compatible = nabosBoard.compatible;
+  profiles = import ./board-profiles.nix;
+  profileName = config.nabos.boardProfile;
+  profile = profiles.${profileName};
+  neutral = profileName == "unselected";
+  modern = profileName == "tagtagtag";
+  hasVoice = modern && packages.lva != null;
+  hasPiper = !neutral && packages.piper != null;
+  compatible = nabosBoard.compatible + lib.optionalString (profileName == "makerfaire2018") "-makerfaire2018";
+  i2cDevice = "dev-i2c\\x2d1.device";
   layout = import ./layout.nix;
   persistLibrary = pkgs.writeText "nabos-persist-library" (builtins.readFile ./runtime/persist.sh);
   tools = with pkgs; [ coreutils util-linux e2fsprogs gnugrep gawk systemd curl
-    ubootTools rauc openssh alsa-utils mpg123 wireplumber pulseaudio ];
+    ubootTools openssh alsa-utils mpg123 wireplumber pulseaudio ]
+    ++ lib.optional (!neutral) pkgs.rauc;
   stateSeeds = pkgs.runCommand "nabos-persistent-defaults" { } ''
     mkdir -p $out/etc/NetworkManager/system-connections $out/var/lib/{NetworkManager,systemd/timesync,tagtagtag-sound,nabos/lva}
     cp ${rootfs}/var/lib/NetworkManager/NetworkManager.state $out/var/lib/NetworkManager/
@@ -201,7 +208,7 @@ in
   services.dbus = { enable = true; packages = [ dbusPolicies ]; };
   security.polkit.enable = true;
   services.rauc = {
-    enable = true; mark-good.enable = false; inherit compatible;
+    enable = !neutral; mark-good.enable = false; inherit compatible;
     bootloader = "uboot"; dataDir = "/data/rauc"; settings = raucSettings;
   };
   services.openssh = {
@@ -221,13 +228,15 @@ in
     nabos = {
       description = "Nabaztag application (states, media, choreography, HTTP :80)";
       wantedBy = [ "multi-user.target" ];
-      wants = [ "device-core.service" "nab-hardware.service" ];
-      after = [ "systemd-tmpfiles-setup.service" "device-core.service" "nab-hardware.service" ];
+      path = lib.optional neutral pkgs.systemd;
+      wants = [ "device-core.service" ] ++ lib.optional (!neutral) "nab-hardware.service";
+      after = [ "systemd-tmpfiles-setup.service" "device-core.service" ] ++ lib.optional (!neutral) "nab-hardware.service";
       environment = {
         XDG_RUNTIME_DIR = "/run/nabos";
         HOME = "/data/nabos";
         NABOS_DATA_DIR = "/data/nabos";
         NABOS_HTTP_ADDR = ":80";
+        NABOS_BOARD_PROFILE = profileName;
         NABOS_SOUNDS_DIRS = packages.soundRoots;
         NABOS_CHOREOGRAPHIES_DIRS = "${packages.assets}/share/nabos/choreographies:/data/nabos/media/choreographies";
       } // lib.optionalAttrs hasPiper {
@@ -248,13 +257,21 @@ in
         ProtectSystem = "strict"; ReadWritePaths = [ "/data/nabos" ] ++ lib.optional hasPiper packages.speechDir;
       };
     };
-    nab-hardware = {
+    nab-hardware = mkIf (!neutral) {
       description = "Nabaztag hardware (D-Bus)";
       wantedBy = [ "multi-user.target" ];
-      requires = [ "dbus.socket" "dev-i2c\\x2d1.device" ] ++ ledDevices;
+      requires = [ "dbus.socket" ] ++ ledDevices ++ lib.optional modern i2cDevice;
       wants = [ "device-core.service" ];
-      after = ledDevices ++ [ "systemd-tmpfiles-setup.service" "tagtagtag-mixerd.service" "device-core.service" "dbus.socket" "dev-i2c\\x2d1.device" ];
-      environment.HOME = "/run/nab-hardware";
+      after = ledDevices ++ [ "systemd-tmpfiles-setup.service" "device-core.service" "dbus.socket" ]
+        ++ lib.optionals modern [ "tagtagtag-mixerd.service" i2cDevice ];
+      environment = {
+        HOME = "/run/nab-hardware";
+        NABOS_BOARD_PROFILE = profileName;
+        NABOS_BUTTON_GPIO = toString profile.button;
+      } // lib.optionalAttrs (profile.earEnables != null) {
+        NABOS_EAR_ENABLE_GPIO_LEFT = toString profile.earEnables.left;
+        NABOS_EAR_ENABLE_GPIO_RIGHT = toString profile.earEnables.right;
+      };
       serviceConfig = {
         Type = "notify"; NotifyAccess = "main";
         User = "nab-hardware"; Group = "nab-hardware"; SupplementaryGroups = [ "gpio" ];
@@ -275,8 +292,8 @@ in
     device-core = {
       description = "Linux device services (D-Bus)";
       wantedBy = [ "multi-user.target" ]; path = tools;
-      wants = [ "user@1004.service" "NetworkManager.service" "rauc.service" ];
-      after = [ "systemd-tmpfiles-setup.service" "user@1004.service" "NetworkManager.service" "rauc.service" ];
+      wants = [ "NetworkManager.service" ] ++ lib.optionals (!neutral) [ "user@1004.service" "rauc.service" ];
+      after = [ "systemd-tmpfiles-setup.service" "NetworkManager.service" ] ++ lib.optionals (!neutral) [ "user@1004.service" "rauc.service" ];
       environment = {
         HOME = "/data/device-core";
         XDG_RUNTIME_DIR = "/run/device-core";
@@ -284,11 +301,11 @@ in
         DEVICE_CORE_DATA_DIR = "/data/device-core";
         DEVICE_CORE_NETWORK_GUARD = "/run/lock/device-core/network";
         DEVICE_CORE_PRESENCE_USER = "nab-hardware";
-        DEVICE_CORE_MAINTENANCE_USERS = "nab-app:nab-hardware";
+        DEVICE_CORE_MAINTENANCE_USERS = lib.optionalString (!neutral) "nab-app:nab-hardware";
         DEVICE_CORE_HOTSPOT_PREFIX = "Nabaztag-";
         DEVICE_CORE_HOTSPOT_UUID = "4e61624f-5300-4000-8000-000000000001";
         DEVICE_CORE_BOOT_HEALTH = "/run/nabos-boot-health";
-        DEVICE_CORE_UPDATE_PREPARE_UNIT = "nabos-rauc-manual.service";
+        DEVICE_CORE_UPDATE_PREPARE_UNIT = lib.optionalString (!neutral) "nabos-rauc-manual.service";
         DEVICE_CORE_UPDATE_PREPARED_BUNDLE = "/data/nabos-rauc-manual/bundle.raucb";
         DEVICE_CORE_AUDIO_ROOTS = packages.soundRoots;
         DEVICE_CORE_SSH_UNIT = "ssh.service";
@@ -305,10 +322,14 @@ in
         ReadWritePaths = [ "/data/device-core" "/run/device-core" "/run/lock/device-core" ];
       };
     };
-    nabos-health = {
+    nabos-health = mkIf (!neutral) {
       description = "Confirm the booted RAUC slot once local services are healthy";
       wantedBy = [ "multi-user.target" ];
       after = [ "device-core.service" "nab-hardware.service" "nabos.service" "user@1004.service" ];
+      environment = {
+        NABOS_AUDIO_CARD = profile.audio;
+        NABOS_AUDIO_CAPTURE = if modern then "1" else "0";
+      };
       unitConfig.OnSuccess = "nabos-board-led-off.service";
       serviceConfig = { Type = "exec"; ExecStart = "${health}"; };
     };
@@ -322,7 +343,7 @@ in
         NoNewPrivileges = true; CapabilityBoundingSet = ""; ProtectSystem = "strict";
       };
     };
-    nabos-rauc-manual = {
+    nabos-rauc-manual = mkIf (!neutral) {
       description = "Prepare an explicitly trusted local NabOS update";
       after = [ "rauc.service" ];
       environment.HOME = "/run/nabos-rauc-manual";
@@ -337,7 +358,7 @@ in
         ReadWritePaths = [ "/data/nabos-rauc-manual" "/run/nabos-rauc-manual" "/run/nabos-rauc-trust" ];
       };
     };
-    tagtagtag-mixerd = {
+    tagtagtag-mixerd = mkIf modern {
       description = "Tagtagtag Sound Mixer Daemon";
       wantedBy = [ "multi-user.target" ];
       bindsTo = [ "dev-input-tagtagtag\\x2dvolume.device" ];
@@ -378,7 +399,7 @@ in
         ReadWritePaths = [ "/var/lib/nabos/lva" ];
       };
     };
-    rauc = {
+    rauc = mkIf (!neutral) {
       path = [ pkgs.ubootTools pkgs.coreutils pkgs.util-linux ];
       unitConfig.ConditionFileNotEmpty = "/usr/share/nabos/ca.cert.pem";
       serviceConfig = {
@@ -396,8 +417,29 @@ in
       unitConfig = { ConditionFileNotEmpty = mkForce "/data/device-core/ssh/authorized_keys"; ConditionPathExists = "!/data/.volatile"; };
       postStart = "${pkgs.coreutils}/bin/sync -f /data/system/ssh/etc/ssh";
     };
-  };
+  } // lib.mapAttrs' (name: _: lib.nameValuePair "nabos-select-${name}" (mkIf neutral {
+    description = "Select the NabOS hardware profile ${name}";
+    path = [ pkgs.coreutils pkgs.ubootTools pkgs.util-linux ];
+    environment.NABOS_BOARD_PROFILE = profileName;
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStart = "${pkgs.runtimeShell} ${./runtime/select-board.sh} ${name}";
+      UMask = "0077";
+      CapabilityBoundingSet = "";
+      DevicePolicy = "closed";
+      DeviceAllow = [ "/dev/mmcblk0 rw" ];
+      PrivateNetwork = true;
+      NoNewPrivileges = true;
+      ProtectHome = true;
+      ProtectSystem = "strict";
+      ReadWritePaths = [ "/run/nabos-board-selection" "/run/fw_printenv.lock" ];
+    };
+  })) (removeAttrs profiles [ "unselected" ]);
   systemd.tmpfiles.rules = lib.splitString "\n" (builtins.readFile (rootfs + "/usr/lib/tmpfiles.d/nabos.conf"))
+    ++ lib.optionals neutral [
+      "d /run/nabos-board-selection 0700 root root -"
+      "f /run/fw_printenv.lock 0600 root root -"
+    ]
     ++ lib.optional hasPiper "d ${packages.speechDir} 2750 nab-app nab-media -";
   environment.systemPackages = [ packages.nabos packages.nab-hardware packages.device-core packages.assets ] ++ tools;
   environment.etc = {
@@ -412,8 +454,8 @@ in
     "nabos/release.env".text = ''
       NABOS_VERSION=${nabosVersion}
       DEVICE_CORE_IMAGE_VERSION=${nabosVersion}
-      DEVICE_CORE_UPDATE_REPO=guilhem/nabos
-      DEVICE_CORE_UPDATE_ASSET=nabos-${nabosTarget}.raucb
+      DEVICE_CORE_UPDATE_REPO=${lib.optionalString (!neutral) "guilhem/nabos"}
+      DEVICE_CORE_UPDATE_ASSET=${lib.optionalString (!neutral) "nabos-${nabosTarget}.raucb"}
       DEVICE_CORE_LVA_UNIT=${lib.optionalString hasVoice "linux-voice-assistant.service"}
     '';
   };

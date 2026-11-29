@@ -42,14 +42,17 @@ dd if="$work/sdcard.img" of="$work/uboot.env" bs=64K skip=16 count=1 status=none
 chmod a-w "$work/"{sdcard.img,rootfs.ext4,boot.vfat,data.ext4,uboot.env}
 bash "$repo/image/test.sh" "$target" "$work/sdcard.img" "$work/rootfs.ext4" \
   "$work/boot.vfat" "$work/data.ext4" "$artifacts/nabos-$target.raucb" "$certificate"
-mkdir "$work/boot" "$work/overlays"
+mkdir "$work/boot"
 mcopy -i "$work/boot.vfat" -s '::*' "$work/boot/"
-debugfs -R "dump /boot/overlays/tagtagtag-sound.dtbo $work/overlays/tagtagtag-sound.dtbo" "$work/rootfs.ext4"
+for profile in unselected tagtagtag makerfaire2018; do
+  mkdir -p "$work/profiles/$profile"
+  debugfs -R "dump /boot/profiles/$profile/dtb \"$work/profiles/$profile/dtb\"" "$work/rootfs.ext4"
+done
 sandbox=$(nix --extra-experimental-features 'nix-command flakes' build "$repo#uboot-sandbox" --no-link --print-out-paths)
 (cd "$sandbox" && sha256sum --check --strict SHA256SUMS)
 export NABOS_UBOOT_SANDBOX="$sandbox" NABOS_IMAGE_TARGET="$target" \
   NABOS_IMAGE_BOOT="$work/boot" NABOS_IMAGE_ENV="$work/uboot.env" \
-  NABOS_IMAGE_DISK="$work/sdcard.img" NABOS_IMAGE_OVERLAYS="$work/overlays" \
+  NABOS_IMAGE_DISK="$work/sdcard.img" NABOS_IMAGE_PROFILES="$work/profiles" \
   NABOS_VENDOR_DTBS="$work/boot"
 (cd "$repo/services" && go test -count=1 ./tests/image)
 printf '%s\n' "$sandbox" > "$repo/build/nix-tmp/uboot-cache-root-$target"

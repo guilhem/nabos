@@ -1,5 +1,5 @@
-# Raspberry Pi firmware only starts U-Boot. The kernel, DTB and overlays are
-# loaded by boot.scr from /boot of the selected RAUC slot, so dtparam/dtoverlay
+# Raspberry Pi firmware only starts U-Boot. The kernel and board profile DTB
+# are loaded by boot.scr from /boot of the selected root slot, so dtparam/dtoverlay
 # lines here would only reach U-Boot, never Linux.
 [all]
 kernel=u-boot.bin
@@ -8,8 +8,7 @@ gpu_mem=16
 # Headless: without a firmware framebuffer U-Boot's video probe fails, so its
 # simple-framebuffer node stays disabled in Linux's DTB.
 max_framebuffers=0
-# No HAT EEPROM probe on GPIO 0/1: Linux overlays are applied explicitly by
-# boot.scr, never from a HAT.
+# No HAT EEPROM probe on GPIO 0/1: Nix assembles the Linux board profiles.
 force_eeprom_read=0
 # Fixes the mini UART clock U-Boot uses for its console (GPIO 14/15 are unused).
 enable_uart=1

@@ -16,6 +16,7 @@
 #include <asm/gpio.h>
 #include <asm/io.h>
 #include <asm/arch/base.h>
+#include "nabos-board-gpio.h"
 
 #define GPIO_FSEL1 0x04
 #define GPIO_CLR0 0x28
@@ -171,41 +172,47 @@ stop:
 	return ret ? ret : stop_ret;
 }
 
-static int nabos_button_init(void)
+/* Each BCM2835/2837 function-select register configures ten GPIOs. */
+static int nabos_button_is_input(unsigned int pin)
+{
+	return !(readl(gpio + (pin / 10) * 4) & (7U << ((pin % 10) * 3)));
+}
+
+static int nabos_button_init(unsigned int pin)
 {
 	int ret = nabos_hw_init();
 
 	if (ret)
 		return ret;
-	ret = gpio_request(17, "nabos-recovery");
+	ret = gpio_request(pin, "nabos-recovery");
 	if (ret)
 		return ret;
-	ret = gpio_direction_input(17);
+	ret = gpio_direction_input(pin);
 	if (ret) {
-		gpio_free(17);
+		gpio_free(pin);
 		return ret;
 	}
-	/* Legacy BCM2835/2837 pull sequence, explicitly pulling GPIO17 high. */
+	/* Legacy BCM2835/2837 pull sequence, pulling the selected button high. */
 	writel(2, gpio + GPIO_PUD);
 	udelay(5);
-	writel(1U << 17, gpio + GPIO_PUDCLK0);
+	writel(1U << pin, gpio + GPIO_PUDCLK0);
 	udelay(5);
 	writel(0, gpio + GPIO_PUD);
 	writel(0, gpio + GPIO_PUDCLK0);
-	if (readl(gpio + GPIO_FSEL1) & (7U << 21)) {
-		gpio_free(17);
+	if (!nabos_button_is_input(pin)) {
+		gpio_free(pin);
 		return -EIO;
 	}
 	return 0;
 }
 
-static int nabos_pressed(void)
+static int nabos_pressed(unsigned int pin)
 {
 	int value;
 
-	if (readl(gpio + GPIO_FSEL1) & (7U << 21))
+	if (!nabos_button_is_input(pin))
 		return -EIO;
-	value = gpio_get_value(17);
+	value = gpio_get_value(pin);
 	return value < 0 ? value : !value;
 }
 #else
@@ -245,14 +252,14 @@ int nabos_recovery_init(void)
 	struct bootstd_priv *std;
 	const char **prefixes;
 #ifndef CONFIG_SANDBOX
+	const char *profile;
+	unsigned int pin;
 	int button_requested = 0;
 #endif
 
 	/* A stale saved action must not survive failure to overwrite it. */
-	if (ret) {
-		nabos_led_fail();
+	if (ret)
 		return ret;
-	}
 	/* The pinned native RAUC getter uses bootstd prefixes, not boot_prefixes. */
 	ret = bootstd_get_priv(&std);
 	if (ret)
@@ -266,21 +273,28 @@ int nabos_recovery_init(void)
 	if (env_get("NABOS_RESET_SLOT") && *env_get("NABOS_RESET_SLOT"))
 		return 0;
 #ifndef CONFIG_SANDBOX
+	profile = env_get("NABOS_BOARD_PROFILE");
+	if (profile && !strcmp(profile, "tagtagtag"))
+		pin = NABOS_GPIO_TAGTAGTAG;
+	else if (profile && !strcmp(profile, "makerfaire2018"))
+		pin = NABOS_GPIO_MAKERFAIRE2018;
+	else
+		return 0;
 	{
 		struct nabos_gesture g;
 		unsigned long now;
 		int feedback = -1, next;
 
-		ret = nabos_button_init();
+		ret = nabos_button_init(pin);
 		if (ret)
 			goto fail;
 		button_requested = 1;
-		nabos_gesture_init(&g, get_timer(0), nabos_pressed());
+		nabos_gesture_init(&g, get_timer(0), nabos_pressed(pin));
 		while (g.action == NABOS_WAIT) {
 			/* Feeds only already-running watchdogs via their cyclic callbacks. */
 			schedule();
 			now = get_timer(0);
-			nabos_gesture_step(&g, now, nabos_pressed());
+			nabos_gesture_step(&g, now, nabos_pressed(pin));
 			next = g.phase == NABOS_ARMED ? 1 :
 				g.phase == NABOS_WINDOW ? !((now - g.window_since) / 250 % 2) : 0;
 			if ((g.phase == NABOS_ARMED || g.phase == NABOS_WINDOW) &&
@@ -292,7 +306,7 @@ int nabos_recovery_init(void)
 			}
 			udelay(1000);
 		}
-		ret = gpio_free(17);
+		ret = gpio_free(pin);
 		button_requested = 0;
 		if (ret)
 			goto fail;
@@ -313,7 +327,7 @@ int nabos_recovery_init(void)
 fail:
 	puts("nabos: physical recovery cancelled\n");
 	if (button_requested)
-		gpio_free(17);
+		gpio_free(pin);
 	/* env_set can lose its old value on ENOMEM; refuse boot if clearing fails. */
 	ret = env_set("nabos_recovery_action", "none");
 	nabos_led_fail();

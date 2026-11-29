@@ -20,6 +20,7 @@ type Env struct {
 	Piper, SpeechDir         string
 	SoundsDirs, ChorDirs     []string
 	Version                  string
+	BoardProfile             string
 	WeatherURL, GeocodingURL string
 }
 
@@ -40,6 +41,7 @@ func loadEnv() Env {
 		SoundsDirs:   strings.Split(env("NABOS_SOUNDS_DIRS", "/usr/share/nabos/sounds:/data/nabos/media/sounds"), ":"),
 		ChorDirs:     strings.Split(env("NABOS_CHOREOGRAPHIES_DIRS", "/usr/share/nabos/choreographies:/data/nabos/media/choreographies"), ":"),
 		Version:      v,
+		BoardProfile: env("NABOS_BOARD_PROFILE", "tagtagtag"),
 		WeatherURL:   env("NABOS_WEATHER_URL", "https://api.open-meteo.com/v1/forecast"),
 		GeocodingURL: env("NABOS_GEOCODING_URL", "https://geocoding-api.open-meteo.com/v1/search"),
 	}

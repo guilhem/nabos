@@ -8,8 +8,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net"
 	"net/http"
+	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
@@ -62,6 +64,10 @@ func (a *App) wifiRoute(next http.HandlerFunc) http.HandlerFunc {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Referrer-Policy", "same-origin")
 		if a.auth.Configured() {
+			if a.env.BoardProfile == "unselected" {
+				http.Error(w, "le choix de carte est réservé au premier démarrage", http.StatusForbidden)
+				return
+			}
 			if !a.auth.Valid(r) {
 				if r.Method == http.MethodGet {
 					http.Redirect(w, r, web.Path(r, "/login"), http.StatusSeeOther)
@@ -77,7 +83,7 @@ func (a *App) wifiRoute(next http.HandlerFunc) http.HandlerFunc {
 				return
 			}
 			if !hotspotSocket(r, s) {
-				if r.URL.Path == "/wifi" && s.ClientReady() {
+				if a.env.BoardProfile != "unselected" && r.URL.Path == "/wifi" && s.ClientReady() {
 					http.Redirect(w, r, web.Path(r, "/setup"), http.StatusSeeOther)
 				} else {
 					http.Error(w, "connectez-vous au hotspot du lapin", http.StatusForbidden)
@@ -87,6 +93,33 @@ func (a *App) wifiRoute(next http.HandlerFunc) http.HandlerFunc {
 		}
 		next(w, r)
 	}
+}
+
+func (a *App) selectBoard(w http.ResponseWriter, r *http.Request) {
+	if err := wifiForm(w, r); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	profile := r.PostForm.Get("profile")
+	switch profile {
+	case "tagtagtag", "makerfaire2018":
+	default:
+		http.Error(w, "choisissez un modèle de carte", http.StatusBadRequest)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 30*time.Second)
+	defer cancel()
+	if err := exec.CommandContext(ctx, "systemctl", "--no-ask-password", "start", "nabos-select-"+profile+".service").Run(); err != nil {
+		slog.Error("select board", "profile", profile, "err", err)
+		back(w, r, "/wifi", errors.New("impossible d’enregistrer ce modèle de carte"), "")
+		return
+	}
+	if err := a.device.Reboot(ctx); err != nil {
+		slog.Error("reboot after board selection", "err", err)
+		back(w, r, "/wifi", errors.New("carte enregistrée, mais le redémarrage a échoué. Validez à nouveau le même modèle ou redémarrez le lapin"), "")
+		return
+	}
+	a.render(w, r, "wifi-board-reboot", "Redémarrage du lapin", nil)
 }
 
 func (a *App) wifiPage(w http.ResponseWriter, r *http.Request) {
