@@ -51,6 +51,7 @@ static unsigned int written;
 
 /* Console callbacks only buffer RAM. The SD driver can itself print. */
 static char line[445], console_text[445];
+static char console_stage[32] = "autoboot";
 static size_t line_used, text_used;
 static bool line_overflow, console_overflow;
 
@@ -196,7 +197,7 @@ static void flush_console(void)
 	if (text_used) {
 		console_text[text_used] = 0;
 		if (written < ATTEMPT_LIMIT - 8)
-			append(MESSAGE, "console", console_text, 0);
+			append(MESSAGE, console_stage, console_text, 0);
 		else
 			console_overflow = true;
 	}
@@ -220,8 +221,11 @@ static void event(u8 type, const char *stage, const char *msg, u32 err)
 	if (written >= ATTEMPT_LIMIT - 4 && type != ERROR &&
 	    strcmp(stage, "recovery-handoff") && strcmp(stage, "kernel-handoff"))
 		report_truncation();
-	else
+	else {
 		append(type, stage, msg, err);
+		if (type == STEP)
+			strlcpy(console_stage, stage, sizeof(console_stage));
+	}
 }
 
 void nabos_boot_log_begin(void)

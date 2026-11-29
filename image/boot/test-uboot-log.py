@@ -69,12 +69,13 @@ def main():
 
         run("nabos_log begin; nabos_log begin; echo Console-first; "
             "echo 'nabos: booting slot B: private-bootargs'; nabos_log step load-kernel; "
-            "nabos_log pause; nabos_log error paused; nabos_log resume; "
+            "echo Console-at-kernel; nabos_log pause; nabos_log error paused; nabos_log resume; "
             "nabos_log error failed 'kernel unreadable'; nabos_log attach; "
             'if test "${nabos_attempt}" = 1; then echo test-passed; else echo test-failed; fi')
         first = records(card.read_bytes(), start)
-        assert [e[3] for e in first] == ["autoboot", "console", "load-kernel", "failed"], first
-        assert first[1][4] == "Console-first" and first[-1][4] == "kernel unreadable"
+        assert [e[3] for e in first] == ["autoboot", "autoboot", "load-kernel", "load-kernel", "failed"], first
+        assert first[1][4] == "Console-first" and first[3][4] == "Console-at-kernel"
+        assert first[-1][4] == "kernel unreadable"
         assert first[-1][2] == 3 and {e[1] for e in first} == {1}
 
         run("nabos_log begin; nabos_log attach; nabos_log step kernel-handoff; "
