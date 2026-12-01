@@ -279,7 +279,7 @@ func TestUIDiagnosticPanel(t *testing.T) {
 				switch {
 				case uiAttribute(n, "id") == "diagnostic-report":
 					reports++
-					if n.Data != "textarea" || n.FirstChild == nil || n.FirstChild.Data != report || uiAncestor(n, "details") == nil {
+					if n.Data != "textarea" || n.FirstChild == nil || n.FirstChild.Data != report || uiAncestor(n, "details") == nil || uiAncestor(n, "footer") == nil {
 						t.Error("want selectable report in a disclosure")
 					}
 				case n.Data == "script" && uiAttribute(n, "src") == "/diagnostics.js":
@@ -304,11 +304,39 @@ func TestUIDiagnosticPanel(t *testing.T) {
 
 func TestUIJournalLink(t *testing.T) {
 	a := testApp(t)
-	checkLinks := func(t *testing.T, w *httptest.ResponseRecorder, prefix string) {
+	checkFooter := func(t *testing.T, w *httptest.ResponseRecorder, prefix string) {
 		t.Helper()
+		doc := uiDocument(t, w)
+		footers := uiElements(doc, "footer")
+		if len(footers) != 1 {
+			t.Fatalf("want one diagnostic footer, got %d", len(footers))
+		}
+		menus := uiElements(footers[0], "details")
+		if len(menus) == 0 {
+			t.Fatal("footer has no disclosure")
+		}
+		menu := menus[0]
+		for _, attr := range menu.Attr {
+			if attr.Key == "open" {
+				t.Fatal("diagnostics are expanded by default")
+			}
+		}
+		summary := menu.FirstChild
+		if summary == nil || summary.Data != "summary" || summary.FirstChild == nil || summary.FirstChild.Data != "Diagnostic" {
+			t.Fatal("missing Diagnostic label")
+		}
 		for _, path := range []string{"/logs", "/logs?format=jsonl"} {
-			if !bytes.Contains(w.Body.Bytes(), []byte(`href="`+prefix+path+`"`)) {
-				t.Errorf("missing journal link %s%s", prefix, path)
+			count := 0
+			for _, link := range uiElements(doc, "a") {
+				if uiAttribute(link, "href") == prefix+path {
+					count++
+					if uiAncestor(link, "details") != menu {
+						t.Errorf("%s is outside the diagnostic menu", path)
+					}
+				}
+			}
+			if count != 1 {
+				t.Errorf("want one link to %s%s, got %d", prefix, path, count)
 			}
 		}
 	}
@@ -317,16 +345,16 @@ func TestUIJournalLink(t *testing.T) {
 			r := httptest.NewRequest(http.MethodGet, "/", nil)
 			w := httptest.NewRecorder()
 			a.render(w, r, name, "Diagnostic", map[string]any{"Snapshot": network.Snapshot{}})
-			checkLinks(t, w, "")
+			checkFooter(t, w, "")
 		})
 	}
 
 	trustIngress(t, a)
 	cookie := serviceSession(t, a)
 	h := a.routes()
-	for _, path := range []string{"/", "/settings", "/wifi"} {
+	for _, path := range []string{"/", "/settings", "/wifi", "/services", "/tags", "/sounds", "/updates"} {
 		w := ingressRequest(h, http.MethodGet, path, nil, cookie)
-		checkLinks(t, w, ingressPath)
+		checkFooter(t, w, ingressPath)
 	}
 	login := ingressRequest(h, http.MethodGet, "/login", nil)
 	if bytes.Contains(login.Body.Bytes(), []byte("/logs")) {

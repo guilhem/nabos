@@ -71,8 +71,9 @@ Logs are private diagnostic data; inspect them before sharing them.
 
 ## Diagnose setup from the web interface
 
-Open **Consulter le journal système** from the Wi-Fi or first-password page,
-or from any page after signing in. The link opens a plain-text snapshot of all
+Expand **Diagnostic** at the bottom of the Wi-Fi or first-password page,
+or at the bottom of any page after signing in. Choose **Consulter le journal
+système** to open a plain-text snapshot of all
 messages still held by journald, newest first, across services and boots.
 Reload to see new messages.
 It works as soon as the web interface is reachable, including when DeviceCore
@@ -92,8 +93,8 @@ while this installation is still marked fresh, its setup journal stays accessibl
 Messages can contain network names, addresses and other private data. Review
 them before posting an excerpt to a public issue.
 
-For a short report you can paste directly into an issue, open **Diagnostic**
-on the Wi-Fi, first-password or Settings page. It includes the current state
+For a short report you can paste directly into an issue, use **Copier le diagnostic**
+in the same menu on the Wi-Fi, first-password or Settings page. It includes the current state
 and the last 48 shareable setup events from this NabOS service instance. Times
 are relative to Linux startup. If hotspot discovery is slow, also note when
 your phone first listed the hotspot. NabOS records when it observed the hotspot.

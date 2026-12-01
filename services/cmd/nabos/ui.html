@@ -11,6 +11,9 @@ header a{color:#fff;text-decoration:none;padding:.5rem .75rem;border-radius:.4re
 header a:hover{background:#ffffff20}header a[aria-current="page"]{background:#fff;color:#702580;font-weight:700;text-decoration:underline;text-underline-offset:.25rem}
 header button{background:transparent;border:1px solid #ffffff80}
 main{max-width:48rem;margin:auto;padding:1.5rem 1rem}
+footer{max-width:48rem;margin:0 auto;padding:0 1rem 1.5rem}
+footer details{border-top:1px solid #d5cbd9;padding:.35rem 0}
+footer summary{width:fit-content;padding:.55rem 0;cursor:pointer;color:#632272}
 section{background:#fff;border:1px solid #e6dfeb;border-radius:.6rem;padding:1.25rem;margin-bottom:1rem;box-shadow:0 1px 3px #0001;min-width:0}
 h1{font-size:1.5rem;margin:0 0 1.25rem}h2{margin:0 0 1rem;font-size:1.15rem}h3{font-size:1rem}
 p{margin:.75rem 0}section>p:last-child{margin-bottom:0}
@@ -45,21 +48,26 @@ pre{overflow:auto;font-size:.85em}code,td{overflow-wrap:anywhere}article+article
 <a href="{{$.URL "/updates"}}"{{if eq .Page "updates"}} aria-current="page"{{end}}>Mises à jour</a></nav>
 <form method="post" action="{{$.URL "/logout"}}"><div class="form-actions"><button>Déconnexion</button></div></form>{{end}}</header>
 <main><h1>{{.Title}}</h1>{{if .Flash}}<p class="ok" role="status">{{.Flash}}</p>{{end}}{{if .Error}}<p class="err" role="alert">{{.Error}}</p>{{end}}
-{{if .JournalAvailable}}<p><a href="{{$.URL "/logs"}}">Consulter le journal système</a> · <a href="{{$.URL "/logs"}}?format=jsonl" download>Télécharger le journal complet (JSONL)</a><br>Il peut contenir des informations privées à retirer avant de le partager.</p>{{end}}
 {{end}}
 
-{{define "bottom"}}</main></body></html>{{end}}
-
-{{define "diagnostic"}}
-<section><details><summary>Diagnostic</summary>
+{{define "bottom"}}</main>
+{{if or .JournalAvailable .Data.Diagnostic}}<footer><details><summary>Diagnostic</summary>
+{{if .JournalAvailable}}<p><a href="{{$.URL "/logs"}}">Consulter le journal système</a> · <a href="{{$.URL "/logs"}}?format=jsonl" download>Télécharger le journal complet (JSONL)</a><br>Le journal peut contenir des informations privées à retirer avant de le partager.</p>{{end}}
+{{if .Data.Diagnostic}}
 <form aria-label="Copier le diagnostic">
 <label for="diagnostic-report">Rapport à partager</label>
 <textarea id="diagnostic-report" rows="8" readonly spellcheck="false" placeholder="Rapport indisponible">{{.Data.Diagnostic}}</textarea>
 <button id="diagnostic-copy" type="button" hidden>Copier le diagnostic</button>
 <p id="diagnostic-copy-status" role="status"></p>
-</form></details></section>
+</form>
 <script src="{{$.URL "/diagnostics.js"}}" defer></script>
 {{end}}
+{{if eq .Page "home"}}<div class="actions">
+<form method="post" action="{{$.URL "/action"}}"><input type="hidden" name="name" value="test_ears"><div class="form-actions"><button>Tester les oreilles</button></div></form>
+<form method="post" action="{{$.URL "/action"}}"><input type="hidden" name="name" value="test_leds"><div class="form-actions"><button>Tester les LED</button></div></form>
+<details><summary>Matériel</summary><pre>{{json .Data.Rabbit.Hardware}}</pre></details>
+</div>{{end}}</details></footer>{{end}}
+</body></html>{{end}}
 
 {{define "setup"}}{{template "top" .}}
 <section><h2>Premier démarrage</h2>
@@ -76,7 +84,6 @@ pre{overflow:auto;font-size:.85em}code,td{overflow-wrap:anywhere}article+article
 <div class="form-actions"><button>Enregistrer</button></div></form>
 <p>Mot de passe oublié plus tard ? Cliquez deux fois sur le bouton, puis maintenez-le appuyé pendant 10 secondes pour l'effacer ; revenez ensuite sur cette page.</p>
 {{end}}</section>
-{{template "diagnostic" .}}
 {{template "bottom" .}}{{end}}
 
 {{define "login"}}{{template "top" .}}
@@ -104,10 +111,7 @@ pre{overflow:auto;font-size:.85em}code,td{overflow-wrap:anywhere}article+article
 <form method="post" action="{{$.URL "/action"}}"><input type="hidden" name="name" value="wakeup"><div class="form-actions"><button>Se réveiller</button></div></form>
 <form method="post" action="{{$.URL "/action"}}"><input type="hidden" name="name" value="cancel"><div class="form-actions"><button>Interrompre</button></div></form>
 </section>
-<section class="actions"><h2>Diagnostic</h2>
-<form method="post" action="{{$.URL "/action"}}"><input type="hidden" name="name" value="test_ears"><div class="form-actions"><button>Tester les oreilles</button></div></form>
-<form method="post" action="{{$.URL "/action"}}"><input type="hidden" name="name" value="test_leds"><div class="form-actions"><button>Tester les LED</button></div></form>
-<details><summary>Matériel</summary><pre>{{json .Data.Rabbit.Hardware}}</pre></details>
+<section class="actions"><h2>Alimentation</h2>
 <form method="post" action="{{$.URL "/action"}}"><input type="hidden" name="name" value="reboot"><div class="form-actions"><button>Redémarrer</button></div></form>
 <form method="post" action="{{$.URL "/action"}}"><input type="hidden" name="name" value="poweroff"><div class="form-actions"><button>Éteindre</button></div></form>
 </section>
@@ -132,7 +136,6 @@ pre{overflow:auto;font-size:.85em}code,td{overflow-wrap:anywhere}article+article
 <p id="session-help">Durée maximale depuis la connexion, appliquée aux nouvelles connexions. Les sessions en cours conservent leur durée.</p>
 <div class="form-actions"><button>Enregistrer le nom et l’accès web</button></div></form></section>
 <section><h2>Wi-Fi</h2><p><a href="{{$.URL "/wifi"}}">Configurer le réseau et les profils Wi-Fi</a></p></section>
-{{template "diagnostic" .}}
 <section><h2>Heure</h2><p>{{template "clock" .Data.Clock}}</p>
 {{if ne .Data.Clock "ntp"}}<form method="post" action="{{$.URL "/clock"}}"><label>Date et heure <input type="datetime-local" name="now" value="{{.Data.Now}}" required></label>
 <div class="form-actions"><button>Régler l'heure</button></div></form><p>Le lapin n'a pas d'horloge sauvegardée par pile : sans Internet, l'heure réglée à la main vaut jusqu'au prochain redémarrage.</p>{{end}}</section>
@@ -403,7 +406,7 @@ pre{overflow:auto;font-size:.85em}code,td{overflow-wrap:anywhere}article+article
 <div id="wifi" data-prefix="{{.Prefix}}" data-mode="{{$s.Status.Mode}}" data-setup="{{.Data.Setup}}">
 <section><h2>{{if .Data.Setup}}1. Connecter le lapin au Wi-Fi{{else}}Connexion Wi-Fi{{end}}</h2>
 <p id="wifi-status" role="status">{{if eq $s.Status.Mode "hotspot"}}Hotspot de secours{{else if eq $s.Status.Mode "client"}}Connecté à {{$s.Status.SSID}}{{else}}Reconnexion en cours{{end}}{{if $s.Status.Address}} — {{$s.Status.Address}}{{end}}</p>
-{{if eq $s.Status.Mode "hotspot"}}<p>Le hotspot utilise la même radio que votre réseau Wi-Fi. Il disparaîtra pendant la tentative ; cette coupure est normale et la connexion continue.</p>
+{{if eq $s.Status.Mode "hotspot"}}<p>Le lapin diffuse son propre réseau Wi-Fi. Il utilise la même radio pour rejoindre le réseau choisi ci-dessous. Son hotspot disparaît donc pendant la tentative.</p>
 {{if .Data.Setup}}
 {{if .Data.Reserved}}<p><b>Appuyez maintenant sur le bouton de la tête du lapin</b> pour autoriser une tentative pendant cinq minutes. La réservation du formulaire ne prolonge pas cette autorisation.</p>
 {{else}}<form method="post" action="{{$.URL "/wifi/reserve"}}"><p>Préparez ce formulaire, puis appuyez sur le bouton de la tête du lapin.</p><div class="form-actions"><button>Préparer la connexion</button></div></form>{{end}}
@@ -428,7 +431,6 @@ pre{overflow:auto;font-size:.85em}code,td{overflow-wrap:anywhere}article+article
 {{if not $.Data.Setup}}<form method="post" action="{{$.URL "/wifi/forget"}}"><input type="hidden" name="uuid" value="{{.UUID}}"><div class="form-actions"><button>Oublier</button></div></form>{{end}}</div>{{else}}<p>Aucun réseau enregistré.</p>{{end}}</section>
 
 </div>{{end}}
-{{template "diagnostic" .}}
 {{if not .Data.Unavailable}}<script src="{{$.URL "/wifi.js"}}" defer></script>{{end}}
 {{template "bottom" .}}{{end}}
 
@@ -439,7 +441,6 @@ pre{overflow:auto;font-size:.85em}code,td{overflow-wrap:anywhere}article+article
 <p>En cas d’échec, le lapin revient à son ancienne connexion ou au hotspot. Rejoignez ce hotspot et ouvrez <a href="http://10.41.0.1/wifi">10.41.0.1</a> pour réessayer.</p>
 <form method="post" action="{{$.URL "/wifi/cancel"}}"><input type="hidden" name="attempt_id" value="{{.Data.Attempt}}"><div class="form-actions"><button>Annuler si le lapin est encore accessible</button></div></form>
 <p><a href="{{$.URL "/wifi"}}">Revenir au Wi-Fi</a></p></section>
-{{template "diagnostic" .}}
 <script src="{{$.URL "/wifi.js"}}" defer></script>
 {{template "bottom" .}}{{end}}
 
