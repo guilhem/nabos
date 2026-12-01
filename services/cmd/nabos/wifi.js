@@ -15,7 +15,9 @@
       const data = await response.json();
       const s = data.status;
       if (transition && String(s.attempt_id) !== transition.dataset.attempt) return;
-      status.textContent = (labels[s.phase] || 'Reconnexion en cours') + (s.address ? ' — ' + s.address : '');
+      document.dispatchEvent(new CustomEvent('nabos:diagnostic', {detail: data.diagnostic}));
+      const state = s.mode === 'hotspot' && s.phase === 'idle' ? 'Hotspot de secours' : labels[s.phase] || 'Reconnexion en cours';
+      status.textContent = state + (s.address ? ' — ' + s.address : '');
       if (authorization) authorization.textContent = data.authorized ? 'Confirmation physique reçue.' : 'Appuyez sur le bouton du lapin pour autoriser cette tentative pendant cinq minutes.';
       document.querySelectorAll('[data-wifi-connect]').forEach(button => {
         button.disabled = s.phase === 'connecting' || (page.dataset.setup === 'true' && !data.authorized);

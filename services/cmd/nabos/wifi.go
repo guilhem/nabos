@@ -42,25 +42,23 @@ func (a *App) wifiRoutes(m *http.ServeMux) {
 	m.HandleFunc("POST /wifi/connect", a.wifiRoute(a.wifiConnect))
 	m.HandleFunc("POST /wifi/cancel", a.wifiRoute(a.wifiCancel))
 	m.HandleFunc("POST /wifi/forget", a.wifiRoute(a.wifiForget))
-	m.HandleFunc("GET /wifi.js", func(w http.ResponseWriter, r *http.Request) {
-		b, _ := uiFS.ReadFile("wifi.js")
-		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Write(b)
-	})
+	m.HandleFunc("GET /wifi.js", uiScript("wifi.js"))
 }
 
 // Check the socket address set by net/http, never Host, forwarded headers or
 // the remote IP. A client on another interface cannot use initial setup.
 func hotspotSocket(r *http.Request, s network.Status) bool {
+	return atHotspotAddress(r) && s.Mode == "hotspot" && s.Address == hotspotAddress
+}
+
+func atHotspotAddress(r *http.Request) bool {
 	addr, ok := r.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr)
-	return ok && addr.IP.Equal(net.ParseIP(hotspotAddress)) && s.Mode == "hotspot" && s.Address == hotspotAddress
+	return ok && addr.IP.Equal(net.ParseIP(hotspotAddress))
 }
 
 func (a *App) wifiRoute(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("Referrer-Policy", "same-origin")
+		noStore(w)
 		if a.auth.Configured() {
 			if !a.auth.Valid(r) {
 				if r.Method == http.MethodGet {
@@ -73,7 +71,11 @@ func (a *App) wifiRoute(next http.HandlerFunc) http.HandlerFunc {
 		} else {
 			s, err := a.net.ReadStatus(r.Context())
 			if err != nil {
-				http.Error(w, network.ErrUnavailable.Error(), http.StatusServiceUnavailable)
+				if r.Method == http.MethodGet && r.URL.Path == "/wifi" && atHotspotAddress(r) {
+					a.wifiUnavailable(w, r)
+				} else {
+					http.Error(w, network.ErrUnavailable.Error(), http.StatusServiceUnavailable)
+				}
 				return
 			}
 			if !hotspotSocket(r, s) {
@@ -92,18 +94,41 @@ func (a *App) wifiRoute(next http.HandlerFunc) http.HandlerFunc {
 func (a *App) wifiPage(w http.ResponseWriter, r *http.Request) {
 	s, err := a.net.Read(r.Context())
 	if err != nil {
-		a.render(w, r, "wifi", "Wi-Fi", map[string]any{"Unavailable": true})
+		a.wifiUnavailable(w, r)
 		return
 	}
-	a.wifiMu.Lock()
-	reserved := a.wifiBrowser(r)
-	a.wifiMu.Unlock()
-	authorized := a.auth.Configured()
-	if !authorized && reserved {
-		token := a.wifiToken(r)
-		authorized, _ = a.net.Authorized(r.Context(), token)
+	token := a.wifiToken(r)
+	reserved := token != ""
+	setup := !a.auth.Configured()
+	authorized := !setup
+	confirmation := ""
+	if setup && reserved {
+		authorized, err = a.net.Authorized(r.Context(), token)
 	}
-	a.render(w, r, "wifi", "Wi-Fi", map[string]any{"Snapshot": s, "Reserved": reserved, "Authorized": authorized, "Setup": !a.auth.Configured()})
+	if setup {
+		confirmation = wifiConfirmation(reserved, authorized)
+		if err != nil {
+			confirmation = "vérification indisponible"
+		}
+	}
+	report := a.diagnosticReport(s.Status, web.PresenceStatus{}, confirmation)
+	a.render(w, r, "wifi", "Wi-Fi", map[string]any{"Snapshot": s, "Reserved": reserved, "Authorized": authorized, "Setup": setup, "Diagnostic": report})
+}
+
+func (a *App) wifiUnavailable(w http.ResponseWriter, r *http.Request) {
+	report := a.diagnosticReport(network.Status{Mode: "unavailable"}, web.PresenceStatus{}, "")
+	a.renderStatus(w, r, http.StatusServiceUnavailable, "wifi", "Wi-Fi", map[string]any{"Unavailable": true, "Diagnostic": report})
+}
+
+func wifiConfirmation(reserved, authorized bool) string {
+	switch {
+	case !reserved:
+		return "aucune réservation pour ce navigateur"
+	case authorized:
+		return "reçue pour ce navigateur"
+	default:
+		return "en attente d’un appui"
+	}
 }
 
 // wifiBrowser is called with wifiMu held. The server owns the lease; a
@@ -133,7 +158,8 @@ func (a *App) wifiStatus(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
 	}
-	authorized := a.auth.Configured()
+	setup := !a.auth.Configured()
+	authorized := !setup
 	reserved := false
 	if token := a.wifiToken(r); token != "" {
 		reserved = true
@@ -145,7 +171,12 @@ func (a *App) wifiStatus(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	wifiJSON(w, map[string]any{"status": s, "reserved": reserved, "authorized": authorized})
+	confirmation := ""
+	if setup {
+		confirmation = wifiConfirmation(reserved, authorized)
+	}
+	report := a.diagnosticReport(s, web.PresenceStatus{}, confirmation)
+	wifiJSON(w, map[string]any{"status": s, "reserved": reserved, "authorized": authorized, "diagnostic": report})
 }
 
 func (a *App) wifiReserve(w http.ResponseWriter, r *http.Request) {
@@ -291,6 +322,7 @@ func (a *App) wifiConnect(w http.ResponseWriter, r *http.Request) {
 		}
 		// This press belongs to Wi-Fi, even if Connect's reply is lost.
 		a.auth.DisarmPresence()
+		a.diagnostics.confirmWiFi()
 	} else if !a.auth.Valid(r) {
 		http.Error(w, "authentication required", http.StatusUnauthorized)
 		return
@@ -305,7 +337,8 @@ func (a *App) wifiConnect(w http.ResponseWriter, r *http.Request) {
 	if a.wifiBrowser(r) {
 		a.wifi.attempt = id
 	}
-	a.render(w, r, "wifi-transition", "Connexion Wi-Fi en cours", map[string]any{"Attempt": id, "Setup": !a.auth.Configured()})
+	report := a.diagnosticReport(network.Status{Phase: "connecting"}, web.PresenceStatus{}, "")
+	a.render(w, r, "wifi-transition", "Connexion Wi-Fi en cours", map[string]any{"Attempt": id, "Setup": !a.auth.Configured(), "Diagnostic": report})
 	if f, ok := w.(http.Flusher); ok {
 		f.Flush()
 	}
@@ -350,45 +383,97 @@ func (a *App) wifiForget(w http.ResponseWriter, r *http.Request) {
 	back(w, r, "/wifi", a.net.Forget(r.Context(), uuid), "Profil oublié")
 }
 
-func (a *App) setupNetwork(w http.ResponseWriter, r *http.Request) bool {
+func (a *App) setupNetwork(w http.ResponseWriter, r *http.Request) (network.Status, bool) {
+	s, event := a.checkSetupNetwork(r.Context())
+	switch event {
+	case "":
+		return s, true
+	case "network_changed":
+		http.Redirect(w, r, web.Path(r, "/wifi"), http.StatusSeeOther)
+	default:
+		a.setupUnavailable(w, r, s)
+	}
+	return s, false
+}
+
+func (a *App) checkSetupNetwork(ctx context.Context) (network.Status, string) {
 	a.wifiMu.Lock()
 	defer a.wifiMu.Unlock()
 	if a.auth.Configured() {
-		return true
+		return network.Status{}, ""
 	}
-	snapshot, err := a.net.Read(r.Context())
+	snapshot, err := a.net.Read(ctx)
 	s := snapshot.Status
 	if err != nil {
 		a.auth.DisarmPresence()
-		http.Error(w, network.ErrUnavailable.Error(), http.StatusServiceUnavailable)
-		return false
+		s.Mode = "unavailable"
+		a.diagnostics.setupEvent("network_unavailable")
+		return s, "network_unavailable"
 	}
 	if !s.ClientReady() || s.Phase == "connecting" {
 		a.auth.DisarmPresence()
-		http.Redirect(w, r, web.Path(r, "/wifi"), http.StatusSeeOther)
-		return false
+		if a.setupGeneration != "" {
+			a.diagnostics.setupEvent("network_changed")
+		}
+		return s, "network_changed"
 	}
-	if a.setupGeneration != snapshot.Status.Generation {
+	if a.setupGeneration != s.Generation {
 		a.auth.DisarmPresence()
-		a.setupGeneration = snapshot.Status.Generation
+		if a.setupGeneration != "" {
+			a.diagnostics.setupEvent("network_changed")
+		}
+		a.setupGeneration = s.Generation
 	}
+	wasInactive := a.auth.PresenceStatus().State == "inactive"
 	if !a.auth.ArmPresence() {
-		http.Error(w, network.ErrUnavailable.Error(), http.StatusServiceUnavailable)
-		return false
+		a.diagnostics.setupEvent("clock_unavailable")
+		return s, "clock_unavailable"
 	}
-	return true
+	if wasInactive {
+		a.diagnostics.record("password-presence", "armed")
+	}
+	return s, ""
+}
+
+func (a *App) setupUnavailable(w http.ResponseWriter, r *http.Request, s network.Status) {
+	noStore(w)
+	p := a.auth.PresenceStatus()
+	p.State = "unavailable"
+	a.renderStatus(w, r, http.StatusServiceUnavailable, "setup", "Bienvenue", map[string]any{
+		"Unavailable": true, "Presence": p.State, "Diagnostic": a.diagnosticReport(s, p, ""),
+	})
 }
 
 // A transferred guard FD holds the daemon's network lock until the admin hash
 // has reached stable storage. UI presence and identity remain application policy.
 func (a *App) setupAdmin(r *http.Request) (string, error) {
 	a.wifiMu.Lock()
-	defer a.wifiMu.Unlock()
+	installing := !a.auth.Configured()
+	outcome := "guard_failed"
+	defer func() {
+		a.wifiMu.Unlock()
+		if installing {
+			a.diagnostics.setupEvent(outcome)
+		}
+	}()
 	guard, err := a.net.Guard(r.Context(), a.setupGeneration)
 	if err != nil {
 		a.auth.DisarmPresence()
 		return "", err
 	}
 	defer guard.Close()
-	return a.auth.Setup(r.FormValue("password"))
+	token, err := a.auth.Setup(r.FormValue("password"))
+	switch {
+	case err == nil:
+		outcome = "configured"
+	case errors.Is(err, web.ErrNoPresence):
+		outcome = "no_presence"
+	case errors.Is(err, web.ErrConfigured):
+		outcome = "already_configured"
+	case errors.Is(err, web.ErrPasswordLength):
+		outcome = "invalid_password"
+	default:
+		outcome = "commit_failed"
+	}
+	return token, err
 }

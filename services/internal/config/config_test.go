@@ -94,6 +94,94 @@ func TestApplicationSchemaRejectsSystemAndOldConfiguration(t *testing.T) {
 	}
 }
 
+func TestInitialSetupSurvivesOnlyUntilProvisioned(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "application.json")
+	check := func(want bool) *Store {
+		t.Helper()
+		st, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.InitialSetup() != want {
+			t.Fatalf("initial setup = %v, want %v", st.InitialSetup(), want)
+		}
+		return st
+	}
+	check(true)
+	st := check(true)
+	if _, err := st.Update(func(s *Settings) error { s.Ears[0] = 4; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	st = check(true)
+	if _, err := st.Update(func(s *Settings) error {
+		s.Admin.Hash = "first-admin"
+		s.Ears[0] = 90
+		return nil
+	}); err == nil || !st.InitialSetup() {
+		t.Fatal("invalid update sealed the initial setup")
+	}
+	if _, err := st.Update(func(s *Settings) error { s.Admin.Hash = "first-admin"; return nil }); err != nil || st.InitialSetup() {
+		t.Fatal("admin commit did not seal initial setup", err)
+	}
+	opened := check(false)
+	reset := opened.Get()
+	reset.Admin = Admin{}
+	if err := writeAtomic(path, reset); err != nil {
+		t.Fatal(err)
+	}
+	if check(false).Get().Admin != (Admin{}) {
+		t.Fatal("old-slot reset left administrator configured")
+	}
+}
+
+func TestInitialSetupFailsClosedWithAmbiguousConfiguration(t *testing.T) {
+	for _, mode := range []string{"old", "old_reset", "quarantine", "sidecar_unreadable"} {
+		t.Run(mode, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "application.json")
+			switch mode {
+			case "old":
+				if err := writeAtomic(path, Defaults()); err != nil {
+					t.Fatal(err)
+				}
+			case "old_reset":
+				settings := Defaults()
+				settings.Admin.Hash = "old-admin"
+				if err := writeAtomic(path, settings); err != nil {
+					t.Fatal(err)
+				}
+				st, err := Open(path)
+				if err != nil || st.InitialSetup() {
+					t.Fatal("existing configured installation opened diagnostics", err)
+				}
+				if err := writeAtomic(path, Defaults()); err != nil {
+					t.Fatal(err)
+				}
+			case "quarantine":
+				if _, err := Open(path); err != nil {
+					t.Fatal(err)
+				}
+				if err := WriteFile(path, []byte("{")); err != nil {
+					t.Fatal(err)
+				}
+			case "sidecar_unreadable":
+				if err := os.Mkdir(path+".setup", 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for range 2 {
+				st, err := Open(path)
+				if err != nil || st.InitialSetup() {
+					t.Fatal("ambiguous installation opened diagnostics", err)
+				}
+			}
+			st, _ := Open(path)
+			if _, err := st.Update(func(s *Settings) error { s.Admin.Hash = "recovered-admin"; return nil }); err != nil {
+				t.Fatal("diagnostic access state prevented ordinary setup", err)
+			}
+		})
+	}
+}
+
 func TestUncertainWritePreservesVisibleAdministrator(t *testing.T) {
 	for _, renamed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("renamed=%v", renamed), func(t *testing.T) {
@@ -121,6 +209,9 @@ func TestUncertainWritePreservesVisibleAdministrator(t *testing.T) {
 			if !errors.Is(err, uncertain) {
 				t.Fatal("lost uncertain write error", err)
 			}
+			if st.InitialSetup() {
+				t.Fatal("uncertain commit kept the journal public")
+			}
 			if _, err := st.Update(func(s *Settings) error { s.Ears = [2]int{1, 2}; return nil }); err != nil {
 				t.Fatal(err)
 			}
@@ -134,6 +225,9 @@ func TestUncertainWritePreservesVisibleAdministrator(t *testing.T) {
 			}
 			if got := reopened.Get().Admin; got != want {
 				t.Fatalf("later save overwrote administrator: %#v", got)
+			}
+			if reopened.InitialSetup() {
+				t.Fatal("uncertain commit reopened the journal after restart")
 			}
 		})
 	}

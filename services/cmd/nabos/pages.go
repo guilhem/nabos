@@ -29,8 +29,17 @@ import (
 	"github.com/guilhem/nabos/services/internal/web"
 )
 
-//go:embed ui.html wifi.js
+//go:embed ui.html wifi.js diagnostics.js
 var uiFS embed.FS
+
+func uiScript(name string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		b, _ := uiFS.ReadFile(name)
+		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Write(b)
+	}
+}
 
 var tmpl = template.Must(template.New("").Funcs(template.FuncMap{
 	"ssid64": func(s network.SSID) string { return base64.StdEncoding.EncodeToString(s) },
@@ -63,6 +72,7 @@ type page struct {
 	Page                string
 	Prefix              string
 	Auth                bool
+	JournalAvailable    bool
 	App                 *App
 	System              *device.Settings
 	Revision            string
@@ -76,14 +86,21 @@ type page struct {
 func (p page) URL(path string) string { return p.Prefix + path }
 
 func (a *App) render(w http.ResponseWriter, r *http.Request, name, title string, data map[string]any) {
+	a.renderStatus(w, r, http.StatusOK, name, title, data)
+}
+
+func (a *App) renderStatus(w http.ResponseWriter, r *http.Request, status int, name, title string, data map[string]any) {
 	active, _, _ := strings.Cut(name, "-")
 	p := page{Title: title, Page: active, Prefix: web.Prefix(r), App: a, Auth: a.auth.Valid(r), S: a.store.Get(), Data: data, Flash: r.URL.Query().Get("ok"), Error: r.URL.Query().Get("err")}
+	p.JournalAvailable = p.Auth || ((active == "wifi" || active == "setup") && a.store.InitialSetup())
 	p.Preferences, _ = a.prefs.Current()
 	p.SSHRevision, _ = data["SSHRevision"].(string)
-	revision, settings, err := a.device.ReadConfig(r.Context())
-	p.Revision, p.SystemError = revision, err
-	if err == nil {
-		p.System = &settings
+	if status == http.StatusOK {
+		revision, settings, err := a.device.ReadConfig(r.Context())
+		p.Revision, p.SystemError = revision, err
+		if err == nil {
+			p.System = &settings
+		}
 	}
 	var buf bytes.Buffer
 	if err := tmpl.ExecuteTemplate(&buf, name, p); err != nil {
@@ -93,6 +110,7 @@ func (a *App) render(w http.ResponseWriter, r *http.Request, name, title string,
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'unsafe-inline'")
+	w.WriteHeader(status)
 	w.Write(buf.Bytes())
 }
 
@@ -109,22 +127,52 @@ func back(w http.ResponseWriter, r *http.Request, to string, err error, ok strin
 
 func (a *App) routes() http.Handler {
 	m := http.NewServeMux()
+	journal := systemJournalHandler()
+	m.HandleFunc("GET /logs", func(w http.ResponseWriter, r *http.Request) {
+		noStore(w)
+		if !a.auth.Valid(r) {
+			if a.auth.Configured() {
+				http.Redirect(w, r, web.Path(r, "/login"), http.StatusSeeOther)
+				return
+			}
+			if !a.store.InitialSetup() {
+				http.Error(w, "Créez un mot de passe pour consulter le journal.", http.StatusForbidden)
+				return
+			}
+		}
+		journal(w, r)
+	})
 	m.HandleFunc("GET /healthz", a.healthz)
 	m.HandleFunc("GET /setup", func(w http.ResponseWriter, r *http.Request) {
+		noStore(w)
 		if a.auth.Configured() {
 			http.Redirect(w, r, web.Path(r, "/"), http.StatusSeeOther)
 			return
 		}
-		if !a.setupNetwork(w, r) {
+		s, ok := a.setupNetwork(w, r)
+		if !ok {
 			return
 		}
-		a.render(w, r, "setup", "Bienvenue", nil)
+		p := a.auth.PresenceStatus()
+		if a.auth.Configured() {
+			http.Redirect(w, r, web.Path(r, "/"), http.StatusSeeOther)
+			return
+		}
+		a.render(w, r, "setup", "Bienvenue", map[string]any{
+			"Presence": p.State, "Diagnostic": a.diagnosticReport(s, p, ""),
+		})
 	})
 	m.HandleFunc("POST /setup", func(w http.ResponseWriter, r *http.Request) {
-		if !a.setupNetwork(w, r) {
+		if !a.auth.Configured() {
+			a.diagnostics.record("password-submit", "")
+		}
+		if _, ok := a.setupNetwork(w, r); !ok {
 			return
 		}
 		if r.FormValue("password") != r.FormValue("confirm") {
+			if !a.auth.Configured() {
+				a.diagnostics.setupEvent("password_mismatch")
+			}
 			back(w, r, "/setup", errors.New("les mots de passe diffèrent"), "")
 			return
 		}
@@ -136,6 +184,8 @@ func (a *App) routes() http.Handler {
 		a.auth.SetCookie(w, r, tok)
 		http.Redirect(w, r, web.Path(r, "/settings"), http.StatusSeeOther)
 	})
+	m.HandleFunc("GET /setup/status", a.setupStatus)
+	m.HandleFunc("GET /diagnostics.js", uiScript("diagnostics.js"))
 	m.HandleFunc("GET /login", func(w http.ResponseWriter, r *http.Request) { a.render(w, r, "login", "Connexion", nil) })
 	m.HandleFunc("POST /login", func(w http.ResponseWriter, r *http.Request) {
 		tok, err := a.auth.Login(r.FormValue("password"))
@@ -202,7 +252,7 @@ func (a *App) routes() http.Handler {
 		}
 		back(w, r, "/sounds", err, "Son supprimé")
 	})
-	return a.proxy.Middleware(a.prefs.Middleware(a.auth.Middleware(m, "/setup", "/login", "/healthz", "/services/mastodon/callback", "/wifi", "/wifi/", "/wifi.js")))
+	return a.proxy.Middleware(a.prefs.Middleware(a.auth.Middleware(m, "/setup", "/setup/status", "/diagnostics.js", "/logs", "/login", "/healthz", "/services/mastodon/callback", "/wifi", "/wifi/", "/wifi.js")))
 }
 
 func (a *App) renderSettings(w http.ResponseWriter, r *http.Request, messages map[string]any) {
@@ -218,6 +268,13 @@ func (a *App) renderSettings(w http.ResponseWriter, r *http.Request, messages ma
 		"Clock": clk, "Now": a.clockNow().In(a.location()).Format("2006-01-02T15:04"),
 		"ProxyAddresses": addresses, "ProxyError": proxyErr,
 		"Preferences": prefs, "PreferencesError": prefsErr, "AllowedDomains": strings.Join(prefs.AllowedDomains, "\n")}
+	status, err := a.net.ReadStatus(r.Context())
+	if err != nil {
+		status.Mode = "unavailable"
+	}
+	presence := a.auth.PresenceStatus()
+	presence.State = ""
+	data["Diagnostic"] = a.diagnosticReport(status, presence, "")
 	if web.Scheme(r) == "https" {
 		if cookie, err := r.Cookie(web.CookieName); err == nil {
 			status, err := a.chatGPT.Status(cookie.Value)

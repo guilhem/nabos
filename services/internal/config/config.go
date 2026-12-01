@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -234,9 +235,10 @@ func clone(s Settings) Settings {
 
 // Store guards the settings file. Readers get copies.
 type Store struct {
-	path string
-	mu   sync.Mutex
-	cur  Settings
+	path         string
+	mu           sync.Mutex
+	cur          Settings
+	initialSetup bool
 	// Recovered is set when a corrupt file was moved aside at load.
 	Recovered string
 }
@@ -248,6 +250,7 @@ func Open(path string) (*Store, error) {
 	st := &Store{path: path, cur: Defaults()}
 	raw, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
+		st.loadInitialSetup(true)
 		return st, nil
 	}
 	if err == nil {
@@ -263,6 +266,7 @@ func Open(path string) (*Store, error) {
 		}
 		if err == nil {
 			st.cur = s
+			st.loadInitialSetup(false)
 			return st, nil
 		}
 	}
@@ -271,7 +275,55 @@ func Open(path string) (*Store, error) {
 		return nil, fmt.Errorf("settings unreadable (%v) and cannot be moved aside: %w", err, rerr)
 	}
 	st.Recovered = aside
+	st.loadInitialSetup(false)
 	return st, nil
+}
+
+// Keep proof of a fresh installation outside the settings decoded by older slots.
+func (st *Store) loadInitialSetup(missing bool) {
+	marker, err := os.ReadFile(st.path + ".setup")
+	st.initialSetup = err == nil && string(marker) == "fresh\n"
+	if st.Recovered != "" || st.cur.Admin.Hash != "" {
+		_ = st.sealInitialSetup()
+		return
+	}
+	if !st.initialSetup && !(missing && errors.Is(err, fs.ErrNotExist)) {
+		return
+	}
+	dir := filepath.Dir(st.path)
+	entries, err := os.ReadDir(dir)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		st.initialSetup = false
+		return
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), filepath.Base(st.path)+".corrupt-") {
+			_ = st.sealInitialSetup()
+			st.initialSetup = false
+			return
+		}
+	}
+	if !st.initialSetup {
+		st.initialSetup = WriteFile(st.path+".setup", []byte("fresh\n")) == nil
+	}
+}
+
+func (st *Store) sealInitialSetup() error {
+	if !st.initialSetup {
+		return nil
+	}
+	if err := WriteFile(st.path+".setup", []byte("provisioned\n")); err != nil {
+		return err
+	}
+	st.initialSetup = false
+	return nil
+}
+
+// InitialSetup permits unauthenticated diagnostics on a verified fresh installation.
+func (st *Store) InitialSetup() bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.initialSetup && st.Recovered == "" && st.cur.Admin.Hash == ""
 }
 
 func (st *Store) Get() Settings {
@@ -297,6 +349,13 @@ func (st *Store) Update(fn func(*Settings) error) (Settings, error) {
 
 // Called with mu held. An uncertain reply must not erase a visible commit later.
 func (st *Store) commit(next Settings, write func(string, Settings) error) (Settings, error) {
+	if next.Admin.Hash != "" || st.cur.Admin.Hash != "" {
+		// Seal before the settings write. An uncertain reply may mean the new
+		// password was persisted, and an older slot can later erase the hash.
+		if err := st.sealInitialSetup(); err != nil {
+			return clone(st.cur), err
+		}
+	}
 	err := write(st.path, next)
 	visible := err == nil
 	if !visible {
