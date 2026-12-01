@@ -67,6 +67,7 @@ type App struct {
 	voiceFetching   bool
 	voiceError      string
 	setupGeneration string
+	diagnostics     setupDiagnostics
 	wifi            *wifiSession
 	mastodonKick    chan struct{}
 	oauth           *oauthLogin
@@ -163,6 +164,9 @@ func NewApp(env Env) (*App, error) {
 			select {
 			case a.events <- appEvent{Event: e, received: time.Now()}:
 			default:
+				if e.Kind == "button" && e.Button == "down" && !a.auth.Configured() {
+					a.diagnostics.record("button-press", "event_queue_full")
+				}
 				slog.Warn("event queue full", "event", e.Kind)
 			}
 		},
@@ -181,6 +185,7 @@ func kick(ch chan struct{}) {
 func (a *App) Run(ctx context.Context) error {
 	ctx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
+	a.diagnostics.record("nabos", "started")
 	a.ctx = ctx
 	defer a.device.Close()
 	a.agent.holdRecovery()
@@ -362,6 +367,7 @@ func (a *App) restoreRabbit() {
 }
 
 func (a *App) onState(s rabbit.State) {
+	a.diagnostics.observeButton(s.Hardware.Button)
 	a.mu.Lock()
 	if s.State != "playing" {
 		asleep := s.State == "asleep"
@@ -386,12 +392,17 @@ func (a *App) setOverride(sleep bool) {
 
 func (a *App) onEvent(e appEvent) {
 	if !a.rabbit.EventCurrent(e.Event) {
+		if e.Kind == "button" && e.Button == "down" && !a.auth.Configured() {
+			a.diagnostics.record("button-press", "hardware_generation_changed")
+		}
 		return
 	}
 	if e.Kind == "button" {
 		a.ha.Button(e.Button)
 		if e.Button == "down" {
-			a.auth.MarkPresence(e.EdgeMonotonicNS)
+			if outcome := a.auth.MarkPresence(e.EdgeMonotonicNS); outcome != "" {
+				a.diagnostics.record("button-press", outcome)
+			}
 		}
 		if e.Button == "double_click_and_hold" {
 			a.stopInteraction()

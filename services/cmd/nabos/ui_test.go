@@ -253,6 +253,55 @@ func TestUIWifiTemplateNavigation(t *testing.T) {
 	}
 }
 
+func TestUIDiagnosticPanel(t *testing.T) {
+	a := testApp(t)
+	const report = "NabOS v1.2.3\nBouton disponible"
+	for _, tt := range []struct {
+		page        string
+		unavailable bool
+	}{
+		{page: "wifi"},
+		{page: "wifi", unavailable: true},
+		{page: "wifi-transition"},
+		{page: "setup"},
+		{page: "setup", unavailable: true},
+		{page: "settings"},
+	} {
+		t.Run(tt.page, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, "/", nil)
+			w := httptest.NewRecorder()
+			a.render(w, r, tt.page, "Diagnostic", map[string]any{
+				"Diagnostic": report, "Unavailable": tt.unavailable, "Presence": "waiting", "Snapshot": network.Snapshot{},
+			})
+			doc := uiDocument(t, w)
+			var reports, scripts, liveStates int
+			for _, n := range uiElements(doc, "") {
+				switch {
+				case uiAttribute(n, "id") == "diagnostic-report":
+					reports++
+					if n.Data != "textarea" || n.FirstChild == nil || n.FirstChild.Data != report || uiAncestor(n, "details") == nil {
+						t.Error("want selectable report in a disclosure")
+					}
+				case n.Data == "script" && uiAttribute(n, "src") == "/diagnostics.js":
+					scripts++
+				case uiAttribute(n, "id") == "setup-presence":
+					liveStates++
+					if uiAttribute(n, "role") != "status" || uiAttribute(n, "data-endpoint") != "/setup/status" || uiAttribute(n, "data-presence") != "waiting" {
+						t.Error("want live setup presence status")
+					}
+				}
+			}
+			wantLiveStates := 0
+			if tt.page == "setup" && !tt.unavailable {
+				wantLiveStates = 1
+			}
+			if reports != 1 || scripts != 1 || liveStates != wantLiveStates {
+				t.Fatalf("got %d reports, %d diagnostic scripts and %d live setup statuses", reports, scripts, liveStates)
+			}
+		})
+	}
+}
+
 func TestUIPublicPagesHaveNoAuthenticatedNavigation(t *testing.T) {
 	core := wifiTestBus(t)
 	core.mu.Lock()

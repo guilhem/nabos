@@ -69,6 +69,28 @@ To inspect journals off the device, copy the journal directory to a Linux
 computer with a recent systemd and use the same `--directory` commands there. The text initrd logs do not need systemd.
 Logs are private diagnostic data; inspect them before sharing them.
 
+## Diagnose setup from the web interface
+
+Open **Diagnostic** on the Wi-Fi, first password, or Settings page. Copy the
+report as soon as the problem occurs. It shows the current state and recent
+setup events, with times relative to the start of Linux. The first hotspot
+observation is when NabOS first saw the device in hotspot mode. For a discovery
+delay, also record when your phone or computer first listed the hotspot.
+
+The web report shows the last 48 shareable events of this NabOS service
+instance. NabOS also writes those events to the system journal as they occur.
+For earlier events, service restarts, or the underlying hardware and network
+messages, read the private journal over SSH or from the SD card as above.
+
+```sh
+sudo journalctl -b -u nabos.service --grep='setup diagnostic' -o short-monotonic
+```
+
+Add shareable events where the relevant decision is made. The web report
+renders each event automatically. Use fixed event codes or explicitly
+normalized values. Keep raw errors, network identifiers, device identifiers,
+and credentials in their respective private paths.
+
 ## Collection and recovery boundaries
 
 U-Boot keeps a bounded history in the 1 MiB reserved region before the FAT

@@ -31,10 +31,11 @@ const (
 )
 
 var (
-	ErrLocked      = errors.New("trop d'essais, réessayez dans une minute")
-	ErrNoPresence  = errors.New("appuyez d'abord sur le bouton de la tête du lapin")
-	ErrConfigured  = errors.New("un mot de passe existe déjà")
-	errBadPassword = errors.New("mot de passe incorrect")
+	ErrLocked         = errors.New("trop d'essais, réessayez dans une minute")
+	ErrNoPresence     = errors.New("appuyez d'abord sur le bouton de la tête du lapin")
+	ErrConfigured     = errors.New("un mot de passe existe déjà")
+	ErrPasswordLength = errors.New("le mot de passe doit faire de 8 à 128 caractères")
+	errBadPassword    = errors.New("mot de passe incorrect")
 )
 
 func hashPassword(pw string, salt []byte, iter int) string {
@@ -44,7 +45,7 @@ func hashPassword(pw string, salt []byte, iter int) string {
 
 func NewAdmin(pw string) (config.Admin, error) {
 	if len(pw) < minPassword || len(pw) > maxPassword {
-		return config.Admin{}, errors.New("le mot de passe doit faire de 8 à 128 caractères")
+		return config.Admin{}, ErrPasswordLength
 	}
 	salt := make([]byte, 16)
 	if _, err := rand.Read(salt); err != nil {
@@ -71,17 +72,29 @@ type Auth struct {
 	// bypassed by concurrent attempts, and hashing is rate limited.
 	login sync.Mutex
 
-	mu       sync.Mutex
-	sessions map[string]time.Time
-	failures int
-	locked   time.Time
-	armed    bool
-	cutoff   uint64
-	presence uint64
+	mu                  sync.Mutex
+	sessions            map[string]time.Time
+	failures            int
+	locked              time.Time
+	armed               bool
+	cutoff              uint64
+	presence            uint64
+	lastPress           string
+	lastPressAt         uint64
+	setupReportComplete bool
+}
+
+// PresenceStatus describes the current setup proof and the last observed button press.
+type PresenceStatus struct {
+	State       string
+	LastPress   string
+	LastPressAt uint64 // CLOCK_MONOTONIC at observation, in nanoseconds
 }
 
 func NewAuth(store *config.Store, prefs *PreferencesPolicy) *Auth {
-	return &Auth{store: store, prefs: prefs, Now: time.Now, MonoNow: monotonicNow, sessions: map[string]time.Time{}}
+	a := &Auth{store: store, prefs: prefs, Now: time.Now, MonoNow: monotonicNow, sessions: map[string]time.Time{}}
+	a.setupReportComplete = a.Configured()
+	return a
 }
 
 func (a *Auth) Configured() bool { return a.store.Get().Admin.Hash != "" }
@@ -114,19 +127,45 @@ func (a *Auth) DisarmPresence() {
 	a.mu.Unlock()
 }
 
-// MarkPresence uses the GPIO CLOCK_MONOTONIC edge, never delivery time.
-func (a *Auth) MarkPresence(edge uint64) {
+// MarkPresence uses the GPIO CLOCK_MONOTONIC edge and returns its diagnostic
+// outcome while first setup is incomplete.
+func (a *Auth) MarkPresence(edge uint64) string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := a.MonoNow()
-	if a.armed && a.cutoff < edge && edge <= now && now-edge < uint64(presenceTTL) && edge > a.presence {
+	var result string
+	switch {
+	case !a.armed:
+		result = "not_armed"
+	case edge == 0:
+		result = "missing_timestamp"
+	case now == 0:
+		result = "clock_unavailable"
+	case edge <= a.cutoff:
+		result = "before_arm"
+	case edge > now:
+		result = "future"
+	case now-edge >= uint64(presenceTTL):
+		result = "stale"
+	case edge <= a.presence:
+		result = "out_of_order"
+	default:
 		a.presence = edge
+		result = "accepted"
 	}
+	if !a.setupReportComplete {
+		a.lastPress, a.lastPressAt = result, now
+		return result
+	}
+	return ""
 }
 
 // present is called with mu held, including at the config commit boundary.
 func (a *Auth) present() bool {
-	now := a.MonoNow()
+	return a.presentAt(a.MonoNow())
+}
+
+func (a *Auth) presentAt(now uint64) bool {
 	return a.armed && a.cutoff < a.presence && a.presence <= now && now-a.presence < uint64(presenceTTL)
 }
 
@@ -136,12 +175,37 @@ func (a *Auth) Present() bool {
 	return a.present()
 }
 
+// PresenceStatus reads the proof without arming or extending it.
+func (a *Auth) PresenceStatus() PresenceStatus {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := a.MonoNow()
+	state := "waiting"
+	switch {
+	case a.setupReportComplete || !a.armed:
+		state = "inactive"
+	case a.presentAt(now):
+		state = "confirmed"
+	case a.presence > a.cutoff && a.presence <= now:
+		state = "expired"
+	}
+	return PresenceStatus{State: state, LastPress: a.lastPress, LastPressAt: a.lastPressAt}
+}
+
 // Reset forgets the password (physical recovery: click then hold the button).
 func (a *Auth) Reset() error {
-	_, err := a.store.Update(func(s *config.Settings) error { s.Admin = config.Admin{}; return nil })
-	a.mu.Lock()
+	settings, err := a.store.Update(func(s *config.Settings) error {
+		// Keep the report and the persisted admin synchronized with concurrent setup.
+		a.mu.Lock()
+		s.Admin = config.Admin{}
+		return nil
+	})
 	a.sessions = map[string]time.Time{}
 	a.armed, a.cutoff, a.presence = false, 0, 0
+	a.setupReportComplete = settings.Admin.Hash != ""
+	if !a.setupReportComplete {
+		a.lastPress, a.lastPressAt = "", 0
+	}
 	a.mu.Unlock()
 	return err
 }
@@ -182,7 +246,7 @@ func (a *Auth) Setup(pw string) (string, error) {
 	// Acquire Store before Auth, so invalidation can proceed while Update waits.
 	// Keep Auth locked through persistence, then release it before newSession.
 	locked := false
-	_, err = a.store.Update(func(s *config.Settings) error {
+	settings, err := a.store.Update(func(s *config.Settings) error {
 		a.mu.Lock()
 		locked = true
 		if !a.present() {
@@ -195,6 +259,7 @@ func (a *Auth) Setup(pw string) (string, error) {
 		return nil
 	})
 	if locked {
+		a.setupReportComplete = settings.Admin.Hash != ""
 		a.mu.Unlock()
 	}
 	if err != nil {

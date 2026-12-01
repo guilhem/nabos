@@ -34,6 +34,7 @@ type wifiCore struct {
 	guardPath             string
 	mu                    sync.Mutex
 	status                network.Status
+	beforeStatusReply     func()
 	reserved              bool
 	physicalExpires       time.Time
 	renewals              int
@@ -62,6 +63,12 @@ func (c *wifiCore) GetAll(iface string) (map[string]dbus.Variant, *dbus.Error) {
 	}, nil
 }
 func (c *wifiCore) Get(iface, name string) (dbus.Variant, *dbus.Error) {
+	c.mu.Lock()
+	before := c.beforeStatusReply
+	c.mu.Unlock()
+	if before != nil && name == "Status" {
+		before()
+	}
 	properties, err := c.GetAll(iface)
 	return properties[name], err
 }

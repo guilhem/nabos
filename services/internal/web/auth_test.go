@@ -241,6 +241,78 @@ func TestPresenceUsesArmedEdgeTime(t *testing.T) {
 	}
 }
 
+func TestPresenceStatusIsPassive(t *testing.T) {
+	a := newAuth(t)
+	now := uint64(10 * time.Minute)
+	a.MonoNow = func() uint64 { return now }
+	check := func(state, reason string, observed uint64) {
+		t.Helper()
+		want := PresenceStatus{State: state, LastPress: reason, LastPressAt: observed}
+		if got := a.PresenceStatus(); got != want {
+			t.Fatalf("presence status = %+v, want %+v", got, want)
+		}
+	}
+	check("inactive", "", 0)
+	if got := a.MarkPresence(now); got != "not_armed" {
+		t.Fatalf("diagnostic press result = %q, want not_armed", got)
+	}
+	check("inactive", "not_armed", now)
+	if a.Present() {
+		t.Fatal("status check armed setup")
+	}
+	a.ArmPresence()
+	check("waiting", "not_armed", now)
+	a.MarkPresence(now)
+	check("waiting", "before_arm", now)
+	cutoff := now
+	now += uint64(time.Second)
+	a.MarkPresence(now + 1)
+	check("waiting", "future", now)
+	a.MarkPresence(0)
+	check("waiting", "missing_timestamp", now)
+	if got := a.MarkPresence(cutoff + 1); got != "accepted" {
+		t.Fatalf("diagnostic press result = %q, want accepted", got)
+	}
+	check("confirmed", "accepted", now)
+	observed := now
+	now = cutoff + 1 + uint64(presenceTTL)
+	check("expired", "accepted", observed)
+	a.MarkPresence(cutoff + 1)
+	check("expired", "stale", now)
+	a.DisarmPresence()
+	check("inactive", "stale", now)
+	a.ArmPresence()
+	check("waiting", "stale", now)
+}
+
+func TestPresenceStatusKeepsInstallationPress(t *testing.T) {
+	a := newAuth(t)
+	now := uint64(10 * time.Minute)
+	a.MonoNow = func() uint64 { return now }
+	a.ArmPresence()
+	now++
+	a.MarkPresence(now)
+	if _, err := a.Setup("carotte-42"); err != nil {
+		t.Fatal(err)
+	}
+	want := PresenceStatus{State: "inactive", LastPress: "accepted", LastPressAt: now}
+	now++
+	if got := a.MarkPresence(now); got != "" {
+		t.Fatalf("new diagnostic event after setup = %q", got)
+	}
+	if got := a.PresenceStatus(); got != want {
+		t.Fatalf("presence status after setup = %+v, want %+v", got, want)
+	}
+	if err := a.Reset(); err != nil {
+		t.Fatal(err)
+	}
+	a.MarkPresence(now)
+	want = PresenceStatus{State: "inactive", LastPress: "not_armed", LastPressAt: now}
+	if got := a.PresenceStatus(); got != want {
+		t.Fatalf("presence status after reset = %+v, want %+v", got, want)
+	}
+}
+
 func TestSetupRechecksPresenceAtCommit(t *testing.T) {
 	for _, invalidate := range []string{"disarm", "expire"} {
 		t.Run(invalidate, func(t *testing.T) {

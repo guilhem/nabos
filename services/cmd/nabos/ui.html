@@ -49,15 +49,33 @@ pre{overflow:auto;font-size:.85em}code,td{overflow-wrap:anywhere}article+article
 
 {{define "bottom"}}</main></body></html>{{end}}
 
+{{define "diagnostic"}}
+<section><details><summary>Diagnostic</summary>
+<form aria-label="Copier le diagnostic">
+<label for="diagnostic-report">Rapport à partager</label>
+<textarea id="diagnostic-report" rows="8" readonly spellcheck="false" placeholder="Rapport indisponible">{{.Data.Diagnostic}}</textarea>
+<button id="diagnostic-copy" type="button" hidden>Copier le diagnostic</button>
+<p id="diagnostic-copy-status" role="status"></p>
+</form></details></section>
+<script src="{{$.URL "/diagnostics.js"}}" defer></script>
+{{end}}
+
 {{define "setup"}}{{template "top" .}}
 <section><h2>Premier démarrage</h2>
+{{if .Data.Unavailable}}
+<p role="alert">La création du mot de passe est temporairement indisponible.</p>
+<p><a href="{{$.URL "/setup"}}">Recharger cette page</a></p>
+{{else}}
 <p>Le Wi-Fi est connecté. Choisissez maintenant le mot de passe d'administration du lapin.</p>
 <p><b>Cette page étant ouverte, appuyez à nouveau sur le bouton de la tête du lapin</b>, puis validez dans les 5 minutes. L'appui utilisé pour connecter le Wi-Fi ne permet pas de créer le mot de passe.</p>
 <form method="post" action="{{$.URL "/setup"}}">
 <label>Mot de passe (8 à 128 caractères)<input type="password" name="password" minlength="8" maxlength="128" required autocomplete="new-password"></label>
 <label>Confirmation<input type="password" name="confirm" minlength="8" maxlength="128" required autocomplete="new-password"></label>
+<p id="setup-presence" role="status" data-endpoint="{{$.URL "/setup/status"}}" data-presence="{{.Data.Presence}}"></p>
 <div class="form-actions"><button>Enregistrer</button></div></form>
-<p>Mot de passe oublié plus tard ? Cliquez deux fois sur le bouton, puis maintenez-le appuyé pendant 10 secondes pour l'effacer ; revenez ensuite sur cette page.</p></section>
+<p>Mot de passe oublié plus tard ? Cliquez deux fois sur le bouton, puis maintenez-le appuyé pendant 10 secondes pour l'effacer ; revenez ensuite sur cette page.</p>
+{{end}}</section>
+{{template "diagnostic" .}}
 {{template "bottom" .}}{{end}}
 
 {{define "login"}}{{template "top" .}}
@@ -113,6 +131,7 @@ pre{overflow:auto;font-size:.85em}code,td{overflow-wrap:anywhere}article+article
 <p id="session-help">Durée maximale depuis la connexion, appliquée aux nouvelles connexions. Les sessions en cours conservent leur durée.</p>
 <div class="form-actions"><button>Enregistrer le nom et l’accès web</button></div></form></section>
 <section><h2>Wi-Fi</h2><p><a href="{{$.URL "/wifi"}}">Configurer le réseau et les profils Wi-Fi</a></p></section>
+{{template "diagnostic" .}}
 <section><h2>Heure</h2><p>{{template "clock" .Data.Clock}}</p>
 {{if ne .Data.Clock "ntp"}}<form method="post" action="{{$.URL "/clock"}}"><label>Date et heure <input type="datetime-local" name="now" value="{{.Data.Now}}" required></label>
 <div class="form-actions"><button>Régler l'heure</button></div></form><p>Le lapin n'a pas d'horloge sauvegardée par pile : sans Internet, l'heure réglée à la main vaut jusqu'au prochain redémarrage.</p>{{end}}</section>
@@ -407,7 +426,9 @@ pre{overflow:auto;font-size:.85em}code,td{overflow-wrap:anywhere}article+article
 <div class="actions"><p>{{.SSID}}</p><form method="post" action="{{$.URL "/wifi/connect"}}"><input type="hidden" name="uuid" value="{{.UUID}}"><div class="form-actions"><button data-wifi-connect{{if and $.Data.Setup (not $.Data.Authorized)}} disabled{{end}}>Utiliser ce profil</button></div></form>
 {{if not $.Data.Setup}}<form method="post" action="{{$.URL "/wifi/forget"}}"><input type="hidden" name="uuid" value="{{.UUID}}"><div class="form-actions"><button>Oublier</button></div></form>{{end}}</div>{{else}}<p>Aucun réseau enregistré.</p>{{end}}</section>
 
-</div><script src="{{$.URL "/wifi.js"}}" defer></script>{{end}}
+</div>{{end}}
+{{template "diagnostic" .}}
+{{if not .Data.Unavailable}}<script src="{{$.URL "/wifi.js"}}" defer></script>{{end}}
 {{template "bottom" .}}{{end}}
 
 {{define "wifi-transition"}}{{template "top" .}}
@@ -416,7 +437,9 @@ pre{overflow:auto;font-size:.85em}code,td{overflow-wrap:anywhere}article+article
 {{if .Data.Setup}}<p>Après reconnexion, ouvrez la <a href="{{$.URL "/setup"}}">page de création du mot de passe d’administration</a>, puis appuyez à nouveau sur le bouton du lapin avant de valider.</p>{{end}}
 <p>En cas d’échec, le lapin revient à son ancienne connexion ou au hotspot. Rejoignez ce hotspot et ouvrez <a href="http://10.41.0.1/wifi">10.41.0.1</a> pour réessayer.</p>
 <form method="post" action="{{$.URL "/wifi/cancel"}}"><input type="hidden" name="attempt_id" value="{{.Data.Attempt}}"><div class="form-actions"><button>Annuler si le lapin est encore accessible</button></div></form>
-<p><a href="{{$.URL "/wifi"}}">Revenir au Wi-Fi</a></p></section><script src="{{$.URL "/wifi.js"}}" defer></script>
+<p><a href="{{$.URL "/wifi"}}">Revenir au Wi-Fi</a></p></section>
+{{template "diagnostic" .}}
+<script src="{{$.URL "/wifi.js"}}" defer></script>
 {{template "bottom" .}}{{end}}
 
 {{define "wifi-released"}}{{template "top" .}}
