@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -13,6 +15,66 @@ import (
 
 	"github.com/guilhem/nabos/services/internal/network"
 )
+
+func TestJournalAccessThroughoutSetup(t *testing.T) {
+	core := wifiTestBus(t)
+	a := testApp(t)
+	h := a.routes()
+	const payload = "NetworkManager: example network\nnab-hardware: example button\n"
+	installJournalFixture(t, "printf '%s' '"+payload+"'")
+	check := func(local string, cookie *http.Cookie, want int) {
+		t.Helper()
+		for _, path := range []string{"/logs", "/logs?format=jsonl"} {
+			w := wifiRequest(h, "GET", path, nil, cookie, local, "", false)
+			if w.Code != want || w.Header().Get("Cache-Control") != "no-store" ||
+				(w.Body.String() == payload) != (want == http.StatusOK) ||
+				(want == http.StatusSeeOther && w.Header().Get("Location") != "/login") {
+				t.Fatalf("%s on %s returned HTTP %d, want %d", path, local, w.Code, want)
+			}
+		}
+	}
+	core.mu.Lock()
+	core.unavailable = true
+	core.mu.Unlock()
+	check(hotspotAddress, nil, http.StatusOK)
+	check("192.0.2.10", nil, http.StatusOK)
+	cookie := serviceSession(t, a)
+	check(hotspotAddress, nil, http.StatusSeeOther)
+	check("192.0.2.10", nil, http.StatusSeeOther)
+	check(hotspotAddress, cookie, http.StatusOK)
+	check("192.0.2.10", cookie, http.StatusOK)
+	if err := a.auth.Reset(); err != nil {
+		t.Fatal(err)
+	}
+	check(hotspotAddress, cookie, http.StatusForbidden)
+	restarted, err := NewApp(a.env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restarted.device.Close()
+	h = restarted.routes()
+	check(hotspotAddress, nil, http.StatusForbidden)
+	check(hotspotAddress, serviceSession(t, restarted), http.StatusOK)
+}
+
+func TestRecoveredSettingsKeepJournalPrivateAfterRestart(t *testing.T) {
+	wifiTestBus(t)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "application.json"), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		a, err := NewApp(Env{DataDir: dir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := a.routes()
+		if w := serviceRequest(h, "GET", "/logs?format=jsonl", nil, nil); w.Code != http.StatusForbidden {
+			t.Fatalf("quarantined settings opened the journal: HTTP %d", w.Code)
+		}
+		a.device.Close()
+	}
+}
 
 func TestSetupDiagnosticsArePassiveAndShareable(t *testing.T) {
 	core := wifiTestBus(t)
@@ -188,7 +250,7 @@ func TestHotspotDiagnosticsWhenDeviceCoreIsUnavailable(t *testing.T) {
 	core.unavailable = true
 	core.mu.Unlock()
 	onHotspot := wifiRequest(h, "GET", "/wifi", nil, nil, hotspotAddress, "", false)
-	if onHotspot.Code != http.StatusServiceUnavailable || !strings.Contains(onHotspot.Body.String(), "diagnostic-report") {
+	if onHotspot.Code != http.StatusServiceUnavailable || !strings.Contains(onHotspot.Body.String(), "diagnostic-report") || !strings.Contains(onHotspot.Body.String(), `href="/logs"`) {
 		t.Fatal("hotspot lost troubleshooting page", onHotspot.Code)
 	}
 	for _, w := range []struct{ method, path, local string }{

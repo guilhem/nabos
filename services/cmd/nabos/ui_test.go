@@ -302,6 +302,38 @@ func TestUIDiagnosticPanel(t *testing.T) {
 	}
 }
 
+func TestUIJournalLink(t *testing.T) {
+	a := testApp(t)
+	checkLinks := func(t *testing.T, w *httptest.ResponseRecorder, prefix string) {
+		t.Helper()
+		for _, path := range []string{"/logs", "/logs?format=jsonl"} {
+			if !bytes.Contains(w.Body.Bytes(), []byte(`href="`+prefix+path+`"`)) {
+				t.Errorf("missing journal link %s%s", prefix, path)
+			}
+		}
+	}
+	for _, name := range []string{"wifi", "wifi-transition", "wifi-released", "setup"} {
+		t.Run(name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, "/", nil)
+			w := httptest.NewRecorder()
+			a.render(w, r, name, "Diagnostic", map[string]any{"Snapshot": network.Snapshot{}})
+			checkLinks(t, w, "")
+		})
+	}
+
+	trustIngress(t, a)
+	cookie := serviceSession(t, a)
+	h := a.routes()
+	for _, path := range []string{"/", "/settings", "/wifi"} {
+		w := ingressRequest(h, http.MethodGet, path, nil, cookie)
+		checkLinks(t, w, ingressPath)
+	}
+	login := ingressRequest(h, http.MethodGet, "/login", nil)
+	if bytes.Contains(login.Body.Bytes(), []byte("/logs")) {
+		t.Error("signed-out login offers the system journal")
+	}
+}
+
 func TestUIPublicPagesHaveNoAuthenticatedNavigation(t *testing.T) {
 	core := wifiTestBus(t)
 	core.mu.Lock()

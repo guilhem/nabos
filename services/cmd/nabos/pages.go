@@ -72,6 +72,7 @@ type page struct {
 	Page                string
 	Prefix              string
 	Auth                bool
+	JournalAvailable    bool
 	App                 *App
 	System              *device.Settings
 	Revision            string
@@ -91,6 +92,7 @@ func (a *App) render(w http.ResponseWriter, r *http.Request, name, title string,
 func (a *App) renderStatus(w http.ResponseWriter, r *http.Request, status int, name, title string, data map[string]any) {
 	active, _, _ := strings.Cut(name, "-")
 	p := page{Title: title, Page: active, Prefix: web.Prefix(r), App: a, Auth: a.auth.Valid(r), S: a.store.Get(), Data: data, Flash: r.URL.Query().Get("ok"), Error: r.URL.Query().Get("err")}
+	p.JournalAvailable = p.Auth || ((active == "wifi" || active == "setup") && a.store.InitialSetup())
 	p.Preferences, _ = a.prefs.Current()
 	p.SSHRevision, _ = data["SSHRevision"].(string)
 	if status == http.StatusOK {
@@ -125,6 +127,21 @@ func back(w http.ResponseWriter, r *http.Request, to string, err error, ok strin
 
 func (a *App) routes() http.Handler {
 	m := http.NewServeMux()
+	journal := systemJournalHandler()
+	m.HandleFunc("GET /logs", func(w http.ResponseWriter, r *http.Request) {
+		noStore(w)
+		if !a.auth.Valid(r) {
+			if a.auth.Configured() {
+				http.Redirect(w, r, web.Path(r, "/login"), http.StatusSeeOther)
+				return
+			}
+			if !a.store.InitialSetup() {
+				http.Error(w, "Créez un mot de passe pour consulter le journal.", http.StatusForbidden)
+				return
+			}
+		}
+		journal(w, r)
+	})
 	m.HandleFunc("GET /healthz", a.healthz)
 	m.HandleFunc("GET /setup", func(w http.ResponseWriter, r *http.Request) {
 		noStore(w)
@@ -235,7 +252,7 @@ func (a *App) routes() http.Handler {
 		}
 		back(w, r, "/sounds", err, "Son supprimé")
 	})
-	return a.proxy.Middleware(a.prefs.Middleware(a.auth.Middleware(m, "/setup", "/setup/status", "/diagnostics.js", "/login", "/healthz", "/services/mastodon/callback", "/wifi", "/wifi/", "/wifi.js")))
+	return a.proxy.Middleware(a.prefs.Middleware(a.auth.Middleware(m, "/setup", "/setup/status", "/diagnostics.js", "/logs", "/login", "/healthz", "/services/mastodon/callback", "/wifi", "/wifi/", "/wifi.js")))
 }
 
 func (a *App) renderSettings(w http.ResponseWriter, r *http.Request, messages map[string]any) {

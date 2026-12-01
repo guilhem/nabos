@@ -237,6 +237,7 @@ in
       };
       serviceConfig = {
         Type = "exec"; User = "nab-app"; Group = "nab-app";
+        SupplementaryGroups = [ "systemd-journal" ];
         EnvironmentFile = "/etc/nabos/release.env";
         RuntimeDirectory = "nabos"; WorkingDirectory = "/run/nabos";
         ExecStartPre = lib.optional hasPiper

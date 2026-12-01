@@ -89,6 +89,20 @@ in pkgs.testers.runNixOSTest {
       wantedBy = [ "multi-user.target" ];
       serviceConfig = { Type = "oneshot"; RemainAfterExit = true; ExecStart = "${pkgs.coreutils}/bin/true"; };
     };
+    users.users.nab-app = { isSystemUser = true; uid = 1001; group = "nab-app"; };
+    users.groups.nab-app.gid = 1001;
+    services.dbus.enable = true;
+    systemd.services.nabos = {
+      requires = [ "dbus.socket" ]; after = [ "dbus.socket" ];
+      environment.NABOS_HTTP_ADDR = "127.0.0.1:8080";
+      serviceConfig = {
+        ExecStart = "${bootLogPackage}/bin/nabos";
+        User = "nab-app"; Group = "nab-app"; SupplementaryGroups = [ "systemd-journal" ];
+        WorkingDirectory = "/run/nabos"; RuntimeDirectory = "nabos";
+        ProtectSystem = "strict"; ReadWritePaths = [ "/data/nabos" ];
+        PrivateDevices = true; NoNewPrivileges = true;
+      };
+    };
     boot.initrd.systemd = {
       storePaths = [ persist library seeds marker ];
       initrdBin = [ pkgs.gnugrep pkgs.findutils ];
@@ -180,6 +194,16 @@ in pkgs.testers.runNixOSTest {
     assert machine.succeed("journalctl -q -t nabos-uboot NABOS_SLOT=B NABOS_ATTEMPT=1 -o cat | wc -l").strip() == "1"
     machine.succeed(f"grep -q boot_id={boot_id} /data/system/first-attempt.log; grep -q initrd-marker /data/system/first-attempt.log")
     machine.succeed(f"journalctl --boot={journal_boot_id} --no-pager | grep -q runtime-marker")
+    machine.succeed("install -d -o nab-app -g nab-app /data/nabos; systemctl start nabos")
+    machine.wait_until_succeeds("curl -fsS http://127.0.0.1:8080/logs -o /run/web-journal")
+    machine.succeed("grep -qx fresh /data/nabos/application.json.setup")
+    recent = machine.succeed("grep -n 'nabos-uboot.*Artifacts ready' /run/web-journal | head -1 | cut -d: -f1")
+    previous = machine.succeed("grep -n 'boot-log-test.*runtime-marker' /run/web-journal | head -1 | cut -d: -f1")
+    assert 0 < int(recent) < int(previous)
+    machine.succeed("systemd-run --quiet --wait -p LogExtraFields=NABOS_TEST_PAYLOAD=$(printf %05000d 0) ${pkgs.coreutils}/bin/echo long-field-marker; journalctl --sync")
+    machine.succeed("systemctl restart nabos")
+    machine.wait_until_succeeds("curl -fsS 'http://127.0.0.1:8080/logs?format=jsonl' -o /run/web-journal.jsonl")
+    machine.succeed("""${pkgs.jq}/bin/jq -en 'any(inputs; .MESSAGE == "long-field-marker" and .NABOS_TEST_PAYLOAD == ("0" * 5000))' /run/web-journal.jsonl""")
     machine.succeed("touch /data/system/fail-next; sync -f /data")
     machine.crash()
     machine.start(allow_reboot=True)

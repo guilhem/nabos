@@ -45,6 +45,7 @@ pre{overflow:auto;font-size:.85em}code,td{overflow-wrap:anywhere}article+article
 <a href="{{$.URL "/updates"}}"{{if eq .Page "updates"}} aria-current="page"{{end}}>Mises à jour</a></nav>
 <form method="post" action="{{$.URL "/logout"}}"><div class="form-actions"><button>Déconnexion</button></div></form>{{end}}</header>
 <main><h1>{{.Title}}</h1>{{if .Flash}}<p class="ok" role="status">{{.Flash}}</p>{{end}}{{if .Error}}<p class="err" role="alert">{{.Error}}</p>{{end}}
+{{if .JournalAvailable}}<p><a href="{{$.URL "/logs"}}">Consulter le journal système</a> · <a href="{{$.URL "/logs"}}?format=jsonl" download>Télécharger le journal complet (JSONL)</a><br>Il peut contenir des informations privées à retirer avant de le partager.</p>{{end}}
 {{end}}
 
 {{define "bottom"}}</main></body></html>{{end}}

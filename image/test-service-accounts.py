@@ -21,6 +21,7 @@ import time
 import wave
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from shutil import which
 
 CORE = 'io.github.guilhem.DeviceCore1'
 HARDWARE = 'io.github.guilhem.NabHardware1'
@@ -164,7 +165,7 @@ def generated_unit_contracts(system_units, user_units):
         'nab-hardware': ('nab-hardware', '/run/nab-hardware', '/run/nab-hardware', {'gpio'},
                          {f'-/sys/class/leds/multi:indicator-{i}/{attr}' for i in range(5)
                           for attr in ('brightness', 'multi_intensity')} | {'-/sys/class/leds/multi:indicator-0/sync'}),
-        'nabos': ('nab-app', '/data/nabos', '/run/nabos', set(),
+        'nabos': ('nab-app', '/data/nabos', '/run/nabos', {'systemd-journal'},
                   {'/data/nabos', speech_dir} if speech else {'/data/nabos'}),
     }
     for name, (owner, home, work, groups, writable) in services.items():
@@ -185,6 +186,9 @@ def generated_unit_contracts(system_units, user_units):
         require('mosquitto.service' not in words(name, 'Wants', section='Unit') and
                 'nabos-rfid.service' not in words(name, 'After', section='Unit'), name + ' obsolete dependencies')
     app = unit_environment(system_units, 'nabos')
+    journalctl = which('journalctl', path=app['PATH'])
+    require(journalctl, 'Journal reader missing from the application PATH')
+    shipped_file(journalctl)
     device = unit_environment(system_units, 'device-core')
     require((speech_dir in app['NABOS_SOUNDS_DIRS'].split(':')) == speech, 'Piper application audio root')
     require((speech_dir in device['DEVICE_CORE_AUDIO_ROOTS'].split(':')) == speech, 'Piper device-core audio root')

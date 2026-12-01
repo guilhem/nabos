@@ -71,25 +71,36 @@ Logs are private diagnostic data; inspect them before sharing them.
 
 ## Diagnose setup from the web interface
 
-Open **Diagnostic** on the Wi-Fi, first password, or Settings page. Copy the
-report as soon as the problem occurs. It shows the current state and recent
-setup events, with times relative to the start of Linux. The first hotspot
-observation is when NabOS first saw the device in hotspot mode. For a discovery
-delay, also record when your phone or computer first listed the hotspot.
+Open **Consulter le journal système** from the Wi-Fi or first-password page,
+or from any page after signing in. The link opens a plain-text snapshot of all
+messages still held by journald, newest first, across services and boots.
+Reload to see new messages.
+It works as soon as the web interface is reachable, including when DeviceCore
+is unavailable. Future services that write to journald appear automatically.
+Choose **Télécharger le journal complet (JSONL)** to keep every journal field,
+including U-Boot's slot, stage and error code. Each line in the file represents
+one entry.
 
-The web report shows the last 48 shareable events of this NabOS service
-instance. NabOS also writes those events to the system journal as they occur.
-For earlier events, service restarts, or the underlying hardware and network
-messages, read the private journal over SSH or from the SD card as above.
+On a fresh installation, anyone who can reach the setup interface can also
+read the journal, including on the home network. Once set, the administrator
+password protects the journal even if the rabbit reopens its hotspot.
+If you reset a password, NabOS recovers damaged settings, or an older
+installation's setup state is unknown, set a password and sign in to read the
+retained journal.
+If the first password is both created and reset entirely on an older slot
+while this installation is still marked fresh, its setup journal stays accessible.
+Messages can contain network names, addresses and other private data. Review
+them before posting an excerpt to a public issue.
+
+For a short report you can paste directly into an issue, open **Diagnostic**
+on the Wi-Fi, first-password or Settings page. It includes the current state
+and the last 48 shareable setup events from this NabOS service instance. Times
+are relative to Linux startup. If hotspot discovery is slow, also note when
+your phone first listed the hotspot. NabOS records when it observed the hotspot.
 
 ```sh
 sudo journalctl -b -u nabos.service --grep='setup diagnostic' -o short-monotonic
 ```
-
-Add shareable events where the relevant decision is made. The web report
-renders each event automatically. Use fixed event codes or explicitly
-normalized values. Keep raw errors, network identifiers, device identifiers,
-and credentials in their respective private paths.
 
 ## Collection and recovery boundaries
 
