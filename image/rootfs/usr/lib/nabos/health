@@ -29,7 +29,9 @@ esac
 # for "sinks", a non-monitor capture source for "sources". Device-core opens ALSA
 # lazily, so this is what proves the audio hardware; a null sink never matches.
 audio_card() {
-	runuser -u nab-audio -- env XDG_RUNTIME_DIR=/run/user/1004 LC_ALL=C pactl list "$1" 2> /dev/null | awk '
+	audio_devices=$(runuser -u nab-audio -- env XDG_RUNTIME_DIR=/run/user/1004 LC_ALL=C \
+		timeout --signal=KILL 5s pactl list "$1" 2>/dev/null) || return 1
+	printf '%s\n' "$audio_devices" | awk '
 		/^(Sink|Source) #/ { if (card && !monitor) found = 1; card = 0; monitor = 0 }
 		/alsa\.card_name = "tagtagtag-sound"/ { card = 1 }
 		/^[[:space:]]*Monitor of Sink: / && $NF != "n/a" { monitor = 1 }

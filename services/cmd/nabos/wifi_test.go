@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/base64"
+	"errors"
 	"github.com/guilhem/nabos/services/internal/devicetest"
 	"golang.org/x/sys/unix"
 	"net"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/godbus/dbus/v5"
+	"github.com/guilhem/nabos/services/internal/hardware"
 	"github.com/guilhem/nabos/services/internal/network"
 	"github.com/guilhem/nabos/services/internal/web"
 )
@@ -45,6 +47,7 @@ type wifiCore struct {
 	forget                string
 	fail                  bool
 	unavailable           bool
+	omitNetworks          bool
 	connectEntered        chan struct{}
 	connectResume         chan struct{}
 }
@@ -56,11 +59,15 @@ func (c *wifiCore) GetAll(iface string) (map[string]dbus.Variant, *dbus.Error) {
 		return nil, dbus.MakeFailedError(context.Canceled)
 	}
 
-	return map[string]dbus.Variant{
+	properties := map[string]dbus.Variant{
 		"Status":   dbus.MakeVariant(c.status),
 		"Networks": dbus.MakeVariant([]network.Network{{SSID: network.SSID{255, 0, 65}, Strength: 90, Security: "wpa-psk"}, {SSID: network.SSID("WiFi"), Strength: 80, Security: "open"}}),
 		"Profiles": dbus.MakeVariant([]network.Profile{{UUID: testProfile, SSID: network.SSID{255, 0, 65}}}),
-	}, nil
+	}
+	if c.omitNetworks {
+		delete(properties, "Networks")
+	}
+	return properties, nil
 }
 func (c *wifiCore) Get(iface, name string) (dbus.Variant, *dbus.Error) {
 	c.mu.Lock()
@@ -418,6 +425,109 @@ func TestWifiAdminAuthAndDetachedConnection(t *testing.T) {
 	}
 	if w := wifiRequest(h, "POST", "/wifi/scan", nil, cookie, "192.168.1.3", "http://10.41.0.1", false); w.Code != http.StatusSeeOther || !strings.Contains(w.Header().Get("Location"), "err=") {
 		t.Fatal("scan rejection lost manual fallback")
+	}
+}
+
+func TestSetupAcceptsPhysicalPressWhileMotorControlIsBlocked(t *testing.T) {
+	core := wifiTestBus(t)
+	a := testApp(t)
+	core.mu.Lock()
+	core.status = network.Status{Mode: "client", Ready: true, Generation: "network:1", Address: "192.0.2.10", Phase: "succeeded"}
+	core.mu.Unlock()
+	owner := appFixture(t, a).Conn
+	refused := make(chan struct{}, 1)
+	if err := owner.ExportMethodTable(map[string]interface{}{
+		"Claim": func() *dbus.Error {
+			select {
+			case refused <- struct{}{}:
+			default:
+			}
+			return dbus.MakeFailedError(errors.New("hardware-quiescing"))
+		},
+	}, hardware.Path, hardware.Destination); err != nil {
+		t.Fatal(err)
+	}
+	if reply, err := owner.RequestName(hardware.Destination, dbus.NameFlagDoNotQueue); err != nil || reply != dbus.RequestNameReplyPrimaryOwner {
+		t.Fatal("hardware owner", reply, err)
+	}
+	if err := a.rabbit.Start(a.ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		a.rabbit.Stop(ctx)
+	})
+	select {
+	case <-refused:
+	case <-time.After(3 * time.Second):
+		t.Fatal("hardware claim was never attempted")
+	}
+	if err := a.rabbit.SetMaintenance(a.ctx, true); !errors.Is(err, hardware.ErrUnavailable) {
+		t.Fatal("unclaimed hardware unexpectedly proved motor shutdown", err)
+	}
+
+	h := a.routes()
+	if w := serviceRequest(h, "GET", "/setup", nil, nil); w.Code != http.StatusOK {
+		t.Fatal("open setup", w.Code)
+	}
+	other, err := dbus.ConnectSystemBus()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	signal := hardware.Destination + ".Button"
+	if err := other.Emit(hardware.Path, signal, "down", a.auth.MonoNow()); err != nil {
+		t.Fatal(err)
+	}
+	if err := other.BusObject().Call("org.freedesktop.DBus.GetId", 0).Err; err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.Emit(hardware.Path, signal, "down", int64(a.auth.MonoNow())); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.Emit(hardware.Path, signal, "down", uint64(1)); err != nil {
+		t.Fatal(err)
+	}
+	pynabWait(t, "authenticated stale press observed", 3*time.Second, func() bool {
+		return a.auth.PresenceStatus().LastPress == "before_arm"
+	})
+	password := url.Values{"password": {"carotte-42"}, "confirm": {"carotte-42"}}
+	if w := serviceRequest(h, "POST", "/setup", password, nil); a.auth.Configured() || !strings.HasPrefix(w.Header().Get("Location"), "/setup?") {
+		t.Fatal("stale, malformed, or foreign press authorized setup", w.Code, w.Header().Get("Location"))
+	}
+
+	if err := owner.Emit(hardware.Path, signal, "down", a.auth.MonoNow()); err != nil {
+		t.Fatal(err)
+	}
+	pynabWait(t, "physical press while claim is blocked", 3*time.Second, a.auth.Present)
+	status := serviceRequest(h, "GET", "/setup/status", nil, nil)
+	if status.Code != http.StatusOK || !strings.Contains(status.Body.String(), "Bouton : inconnu") || !strings.Contains(status.Body.String(), "Dernier appui reçu par NabOS : accepté") {
+		t.Fatal("setup status must distinguish unknown hardware status from an accepted press", status.Code, status.Body.String())
+	}
+	if w := serviceRequest(h, "POST", "/setup", password, nil); w.Header().Get("Location") != "/settings" || !a.auth.Configured() {
+		t.Fatal("physical press did not authorize setup", w.Code, w.Header().Get("Location"))
+	}
+	if a.rabbit.Ready() {
+		t.Fatal("setup enabled motor control")
+	}
+}
+
+func TestSetupWithUnavailableNetworkList(t *testing.T) {
+	core := wifiTestBus(t)
+	core.mu.Lock()
+	core.status = network.Status{Mode: "client", Ready: true, Generation: "network:1", Phase: "idle", Address: "192.0.2.10"}
+	core.omitNetworks = true
+	core.mu.Unlock()
+	a := testApp(t)
+	h := a.routes()
+	if w := serviceRequest(h, "GET", "/setup", nil, nil); w.Code != http.StatusOK {
+		t.Fatal("opening setup with a known connection and no network list", w.Code)
+	}
+	freshDown(t, a)
+	password := url.Values{"password": {"carotte-42"}, "confirm": {"carotte-42"}}
+	if w := serviceRequest(h, "POST", "/setup", password, nil); w.Header().Get("Location") != "/settings" || !a.auth.Configured() {
+		t.Fatal("saving password with no network list", w.Code, w.Header().Get("Location"))
 	}
 }
 

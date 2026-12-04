@@ -482,10 +482,177 @@ func TestFailedPhysicalCleanupBlocksReadiness(t *testing.T) {
 	}
 }
 
+func TestHardwareReconnectWaitsForControlAdmission(t *testing.T) {
+	f := newBus(t)
+	e := readyEngine(t, f, Handlers{})
+	if _, err := f.conn.ReleaseName(hardware.Destination); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, func() bool { _, online := e.hw.Snapshot(); return !online && !e.Ready() })
+	f.mu.Lock()
+	f.controlBlocked = true
+	f.mu.Unlock()
+	if _, err := f.conn.RequestName(hardware.Destination, dbus.NameFlagDoNotQueue); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, func() bool { s, _ := e.State(); return s.HardwareReady() })
+	if e.Ready() {
+		t.Fatal("replacement hardware advertised ready before control admission")
+	}
+	if _, err := e.Send(context.Background(), Command{Action: Wakeup}); err == nil {
+		t.Fatal("replacement hardware accepted work before control admission")
+	}
+	f.mu.Lock()
+	f.controlBlocked = false
+	f.mu.Unlock()
+	eventually(t, e.Ready)
+	if _, err := e.Send(context.Background(), Command{Action: Wakeup}); err != nil {
+		t.Fatal("replacement hardware did not accept work after control admission", err)
+	}
+	f.mu.Lock()
+	f.controlBlocked = true
+	f.mu.Unlock()
+	eventually(t, func() bool { return !e.Ready() })
+	f.mu.Lock()
+	f.controlBlocked = false
+	f.mu.Unlock()
+	eventually(t, e.Ready)
+}
+
+func TestReadyWaitsForEngineToObserveReplacement(t *testing.T) {
+	f := newBus(t)
+	entered, resume := make(chan struct{}), make(chan struct{})
+	e := readyEngine(t, f, Handlers{OnEvent: func(ev Event) {
+		if ev.Kind == "button" {
+			close(entered)
+			<-resume
+		}
+	}})
+	t.Cleanup(func() { close(resume) })
+	if err := f.conn.Emit(hardware.Path, hardware.Destination+".Button", "click", uint64(0)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("button event never reached the engine")
+	}
+	old := e.hw.Generation()
+	if _, err := f.conn.ReleaseName(hardware.Destination); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, func() bool { _, online := e.hw.Snapshot(); return !online })
+	if _, err := f.conn.RequestName(hardware.Destination, dbus.NameFlagDoNotQueue); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, func() bool {
+		generation := e.hw.Generation()
+		status, admitted := e.hw.ControlStatus(generation)
+		return generation != old && admitted && status.Ready()
+	})
+	if e.Ready() {
+		t.Fatal("old engine state published as ready for replacement hardware")
+	}
+}
+
+func TestActivityStaysOnItsAdmittedHardwareGeneration(t *testing.T) {
+	f := newBus(t)
+	f.mu.Lock()
+	f.status.Left, f.status.Right = 7, 8
+	f.mu.Unlock()
+	var events []Event
+	e := New(Options{}, Handlers{OnEvent: func(ev Event) {
+		if ev.Kind == "ears" {
+			events = append(events, ev)
+		}
+	}})
+	if err := e.hw.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := cleanupContext()
+		defer cancel()
+		_ = e.hw.Stop(ctx)
+	})
+	controlReady := func() bool {
+		_, admitted := e.hw.ControlStatus(e.hw.Generation())
+		return admitted
+	}
+	detect := func(ctx context.Context) (Result, int16, int16, error) {
+		left, right, err := e.hw.ReadEars(ctx, true)
+		return Result{}, left, right, err
+	}
+	result := func() taskResult {
+		t.Helper()
+		deadline := time.After(time.Second)
+		for {
+			select {
+			case input := <-e.inputs:
+				if done, ok := input.(taskResult); ok {
+					return done
+				}
+			case <-deadline:
+				t.Fatal("activity did not report completion")
+			}
+		}
+	}
+	eventually(t, controlReady)
+	admittedGeneration := e.hw.Generation()
+	e.hardwareGeneration = admittedGeneration
+	e.left, e.right = 4, 5
+	e.launch("detect", admittedGeneration, nil, detect)
+	delayed := result()
+	if delayed.err != nil || delayed.cleanup != nil || delayed.left != 7 || delayed.right != 8 {
+		t.Fatalf("original measurement did not finish before replacement: %+v", delayed)
+	}
+	e.blocked = false
+	e.hardware(hardware.Event{Kind: "ear_moved", Generation: admittedGeneration})
+	if e.detectAt.IsZero() {
+		t.Fatal("manual movement did not schedule detection")
+	}
+
+	if _, err := f.conn.ReleaseName(hardware.Destination); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, func() bool { _, online := e.hw.Snapshot(); return !online })
+	if _, err := f.conn.RequestName(hardware.Destination, dbus.NameFlagDoNotQueue); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, controlReady)
+	current := e.hw.Generation()
+	if current == admittedGeneration {
+		t.Fatal("hardware ownership never advanced")
+	}
+	e.hardware(hardware.Event{Kind: "online", Generation: current})
+	if !e.detectAt.IsZero() {
+		t.Fatal("manual movement scheduled detection on replacement hardware")
+	}
+	e.completed(delayed)
+	if e.left != 4 || e.right != 5 || len(events) != 0 {
+		t.Fatalf("old measurement was applied or emitted: %d %d %+v", e.left, e.right, events)
+	}
+
+	e.launch("detect", admittedGeneration, nil, detect)
+	stale := result()
+	if !errors.Is(stale.err, hardware.ErrStale) || !errors.Is(stale.cleanup, hardware.ErrStale) {
+		t.Fatalf("old activity or cleanup crossed into replacement: %+v", stale)
+	}
+	e.completed(stale)
+	if !controlReady() {
+		t.Fatal("stale cleanup dropped the current claim")
+	}
+
+	e.launch("detect", current, nil, detect)
+	e.completed(result())
+	if e.left != 7 || e.right != 8 || len(events) != 1 || events[0].generation != current {
+		t.Fatalf("current measurement did not reach the engine: %d %d %+v", e.left, e.right, events)
+	}
+}
+
 func TestHardwareReconnectionRejectsOldSignalsAndBoundWorker(t *testing.T) {
 	f := newBus(t)
 	events := make(chan hardware.Event, 32)
-	client := hardware.New(func(ev hardware.Event) { events <- ev })
+	client := hardware.New(func(ev hardware.Event) { events <- ev }, nil)
 	if err := client.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}

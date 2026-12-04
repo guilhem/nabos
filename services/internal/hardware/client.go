@@ -57,18 +57,23 @@ type Event struct {
 	Generation      uint64
 }
 type Client struct {
-	mu         sync.RWMutex
-	conn       *dbus.Conn
-	owner      string
-	generation uint64
-	status     Status
-	claimed    bool
-	callback   func(Event)
-	cancel     context.CancelFunc
-	done       chan struct{}
+	mu           sync.RWMutex
+	conn         *dbus.Conn
+	owner        string
+	generation   uint64
+	status       Status
+	claimed      bool
+	control      bool
+	controlProbe chan struct{}
+	callback     func(Event)
+	buttonDown   func(uint64)
+	cancel       context.CancelFunc
+	done         chan struct{}
 }
 
-func New(callback func(Event)) *Client { return &Client{callback: callback} }
+func New(callback func(Event), buttonDown func(uint64)) *Client {
+	return &Client{callback: callback, buttonDown: buttonDown, controlProbe: make(chan struct{}, 1)}
+}
 func Connect() (*dbus.Conn, error) {
 	if addr := os.Getenv("NABOS_DEVICE_BUS_ADDRESS"); addr != "" {
 		return dbus.Connect(addr)
@@ -90,6 +95,11 @@ func (c *Client) Snapshot() (Status, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.status, c.claimed && c.conn != nil && c.conn.Connected()
+}
+func (c *Client) ControlStatus(generation uint64) (Status, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.status, generation == c.generation && c.control && c.claimed && c.conn != nil && c.conn.Connected()
 }
 func (c *Client) Generation() uint64 { c.mu.RLock(); defer c.mu.RUnlock(); return c.generation }
 func (c *Client) SameGeneration(e Event) bool {
@@ -122,7 +132,7 @@ func (c *Client) invalidateAt(conn *dbus.Conn, generation uint64) bool {
 		c.mu.Unlock()
 		return false
 	}
-	c.claimed = false
+	c.claimed, c.control = false, false
 	c.owner = ""
 	c.generation++
 	c.status = Status{Left: -1, Right: -1}
@@ -217,10 +227,12 @@ func (c *Client) recover(ctx context.Context, conn *dbus.Conn) error {
 	c.owner = owner
 	c.generation++
 	c.status = s
-	c.claimed = true
+	c.claimed, c.control = true, false
 	e := Event{Kind: "online", Status: s, Generation: c.generation}
 	c.mu.Unlock()
 	c.emit(e)
+	// A claim permits a quiescence check even while command admission is closed.
+	_, _ = c.CheckControl(ctx)
 	return nil
 }
 func (c *Client) monitor(ctx context.Context, conn *dbus.Conn, signals <-chan *dbus.Signal) {
@@ -241,6 +253,8 @@ func (c *Client) monitor(ctx context.Context, conn *dbus.Conn, signals <-chan *d
 				if err := c.recover(ctx, conn); err != nil {
 					log.Printf("hardware recovery: %v", err)
 				}
+			} else {
+				_, _ = c.CheckControl(ctx)
 			}
 		case sig, ok := <-signals:
 			if !ok {
@@ -261,6 +275,18 @@ func (c *Client) monitor(ctx context.Context, conn *dbus.Conn, signals <-chan *d
 					log.Printf("hardware recovery: %v", err)
 				}
 				continue
+			}
+			// A physical press is observable even when motor control cannot be claimed.
+			if c.buttonDown != nil && sig.Path == Path && sig.Name == Destination+".Button" && len(sig.Body) == 2 {
+				edge, timestampOK := sig.Body[1].(uint64)
+				if sig.Body[0] == "down" && timestampOK {
+					check, cancel := context.WithTimeout(ctx, Timeout)
+					err := authenticate(check, conn, sig.Sender)
+					cancel()
+					if err == nil {
+						c.buttonDown(edge)
+					}
+				}
 			}
 			c.mu.RLock()
 			owner, generation, claimed := c.owner, c.generation, c.claimed
@@ -315,11 +341,48 @@ type generationKey struct{}
 
 // Bind prevents an old worker from mutating a recovered owner's hardware.
 func (c *Client) Bind(ctx context.Context) context.Context {
-	c.mu.RLock()
-	g := c.generation
-	c.mu.RUnlock()
-	return context.WithValue(ctx, generationKey{}, g)
+	return BindGeneration(ctx, c.Generation())
 }
+
+// BindGeneration keeps a worker on the hardware generation admitted by its caller.
+func BindGeneration(ctx context.Context, generation uint64) context.Context {
+	return context.WithValue(ctx, generationKey{}, generation)
+}
+
+// CheckControl confirms mutation admission for the current claim without
+// changing hardware. The result is tied to the generation verified by call.
+func (c *Client) CheckControl(ctx context.Context) (uint64, error) {
+	ctx, cancel := context.WithTimeout(ctx, Timeout)
+	defer cancel()
+	// Serialize the check and result so a delayed success cannot override a refusal.
+	select {
+	case c.controlProbe <- struct{}{}:
+		defer func() { <-c.controlProbe }()
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
+	ctx = c.Bind(ctx)
+	generation := ctx.Value(generationKey{}).(uint64)
+	_, err := c.call(ctx, "CheckControl")
+	c.mu.Lock()
+	if !c.claimed || c.generation != generation {
+		c.mu.Unlock()
+		if err != nil {
+			return generation, err
+		}
+		return generation, ErrStale
+	}
+	ready := err == nil
+	changed := c.control != ready
+	c.control = ready
+	event := Event{Kind: "changed", Status: c.status, Generation: generation}
+	c.mu.Unlock()
+	if changed {
+		c.emit(event)
+	}
+	return generation, err
+}
+
 func (c *Client) call(ctx context.Context, method string, args ...any) (*dbus.Call, error) {
 	c.mu.RLock()
 	conn, owner, generation, claimed := c.conn, c.owner, c.generation, c.claimed
@@ -443,9 +506,10 @@ func (c *Client) Drop() { c.DropContext(context.Background()) }
 // DropContext cannot revoke a connection that belongs to a newer activity generation.
 func (c *Client) DropContext(ctx context.Context) {
 	c.mu.RLock()
-	conn, generation := c.conn, c.generation
+	conn, generation, claimed := c.conn, c.generation, c.claimed
 	c.mu.RUnlock()
-	if expected, ok := ctx.Value(generationKey{}).(uint64); ok && expected != generation {
+	// Work without a claim could not reach the hardware. Keep listening for presses.
+	if expected, ok := ctx.Value(generationKey{}).(uint64); ok && (!claimed || expected != generation) {
 		return
 	}
 	if conn != nil && c.invalidateAt(conn, generation) {

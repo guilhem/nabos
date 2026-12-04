@@ -402,8 +402,7 @@ func (a *App) checkSetupNetwork(ctx context.Context) (network.Status, string) {
 	if a.auth.Configured() {
 		return network.Status{}, ""
 	}
-	snapshot, err := a.net.Read(ctx)
-	s := snapshot.Status
+	s, err := a.net.ReadStatus(ctx)
 	if err != nil {
 		a.auth.DisarmPresence()
 		s.Mode = "unavailable"

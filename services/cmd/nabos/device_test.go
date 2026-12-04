@@ -2,13 +2,158 @@ package main
 
 import (
 	"context"
+	"errors"
+	"testing"
+	"time"
+
 	"github.com/godbus/dbus/v5"
 	"github.com/guilhem/nabos/services/internal/device"
 	"github.com/guilhem/nabos/services/internal/devicetest"
+	"github.com/guilhem/nabos/services/internal/hardware"
 	"github.com/guilhem/nabos/services/internal/rabbit"
-	"testing"
-	"time"
 )
+
+type maintenanceHardware struct {
+	*nativeFixture
+	uncertain, blocked bool
+	claims             int
+}
+
+func (f *maintenanceHardware) Claim() *dbus.Error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.claims++
+	return nil
+}
+
+func (f *maintenanceHardware) CheckControl() *dbus.Error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.blocked {
+		return dbus.MakeFailedError(errors.New("hardware-quiescing-or-maintenance"))
+	}
+	return nil
+}
+
+func (f *maintenanceHardware) SetLeds(colors []hardware.Color) *dbus.Error {
+	f.mu.Lock()
+	blocked := f.blocked
+	if blocked {
+		f.leds++
+	}
+	f.mu.Unlock()
+	if blocked {
+		return dbus.MakeFailedError(errors.New("hardware-quiescing-or-maintenance"))
+	}
+	return f.nativeFixture.SetLeds(colors)
+}
+
+func (f *maintenanceHardware) WaitEarsIdle() *dbus.Error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.uncertain {
+		return dbus.MakeFailedError(errors.New("physical idle unconfirmed"))
+	}
+	return nil
+}
+
+func TestMaintenanceReservesDegradedHardwareOnlyWithProof(t *testing.T) {
+	a := testApp(t)
+	f := appFixture(t, a)
+	devicetest.UseCurrentUser(t, "NABOS_HARDWARE_USER")
+	native := &maintenanceHardware{nativeFixture: &nativeFixture{conn: f.Conn, status: hardware.Status{
+		Model: "test", LeftEar: "broken", RightEar: "ok", Leds: true, Button: true, Left: -1,
+	}}, uncertain: true, blocked: true}
+	if _, err := f.Conn.RequestName(hardware.Destination, dbus.NameFlagDoNotQueue); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Conn.Export(native, hardware.Path, hardware.Destination); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Conn.Export(native, hardware.Path, "org.freedesktop.DBus.Properties"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	a.ctx = ctx
+	t.Cleanup(func() {
+		cancel()
+		stop, finish := context.WithTimeout(context.Background(), time.Second)
+		defer finish()
+		a.rabbit.Stop(stop)
+	})
+	if _, err := a.device.Call(ctx, "Manager", "RegisterAgent", device.Path("Agent")); err != nil {
+		t.Fatal(err)
+	}
+	a.agent.holdRecovery()
+	if err := a.rabbit.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pynabWait(t, "broken ear visible", time.Second, func() bool {
+		state, _ := a.rabbit.State()
+		return state.Hardware.LeftEar == "broken"
+	})
+	if err := f.Agent(ctx, "Acquire", "unproved").Err; err == nil {
+		t.Fatal("maintenance accepted unconfirmed motor cut-off")
+	}
+	if err := f.Agent(ctx, "Abort", "unproved").Err; err != nil {
+		t.Fatal(err)
+	}
+	native.mu.Lock()
+	native.uncertain = false
+	native.mu.Unlock()
+	pynabWait(t, "claim recovered", 3*time.Second, func() bool {
+		native.mu.Lock()
+		claims := native.claims
+		native.mu.Unlock()
+		state, _ := a.rabbit.State()
+		return claims >= 2 && state.Hardware.LeftEar == "broken"
+	})
+	var token string
+	if err := f.Agent(ctx, "Acquire", "proved").Store(&token); err != nil || token == "" {
+		t.Fatal("maintenance refused proven stationary ears", err)
+	}
+	native.mu.Lock()
+	ledCalls := native.leds
+	native.mu.Unlock()
+	if ledCalls != 0 || a.rabbit.Ready() || len(a.mediaGate) != 1 {
+		t.Fatal("maintenance attempted a LED mutation, advertised readiness or reopened media")
+	}
+
+	f.Mu.Lock()
+	f.Maintenance = true
+	f.Mu.Unlock()
+	if err := f.Agent(ctx, "Release", token).Err; err != nil {
+		t.Fatal(err)
+	}
+	a.agent.recover(ctx)
+	f.Mu.Lock()
+	f.Maintenance = false
+	f.Mu.Unlock()
+	a.agent.recover(ctx)
+	if len(a.mediaGate) != 1 || a.rabbit.Ready() {
+		t.Fatal("maintenance resumed degraded product activity")
+	}
+	native.mu.Lock()
+	native.status.LeftEar, native.status.Left = "ok", 0
+	healthy := native.status
+	native.mu.Unlock()
+	native.event(t, "Changed", healthy)
+	pynabWait(t, "repair visible", time.Second, func() bool {
+		state, _ := a.rabbit.State()
+		return state.HardwareReady()
+	})
+	a.agent.recover(ctx)
+	if len(a.mediaGate) != 1 || a.rabbit.Ready() {
+		t.Fatal("healthy sensors opened gameplay before hardware maintenance released control")
+	}
+	native.mu.Lock()
+	native.blocked = false
+	native.mu.Unlock()
+	a.agent.recover(ctx)
+	if len(a.mediaGate) != 0 || !a.rabbit.Ready() {
+		t.Fatal("healthy product did not reopen after trusted recovery")
+	}
+}
 
 func TestMaintenanceAgentKeepsGateAndAuthenticatesDaemon(t *testing.T) {
 	a := testApp(t)

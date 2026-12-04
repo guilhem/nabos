@@ -2,10 +2,9 @@ package main
 
 import (
 	"context"
-	"github.com/godbus/dbus/v5"
-	"github.com/guilhem/nabos/services/internal/device"
-	"github.com/guilhem/nabos/services/internal/devicetest"
-	"github.com/guilhem/nabos/services/internal/rabbit"
+	"io"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +12,11 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/godbus/dbus/v5"
+	"github.com/guilhem/nabos/services/internal/device"
+	"github.com/guilhem/nabos/services/internal/devicetest"
+	"github.com/guilhem/nabos/services/internal/rabbit"
 )
 
 // This hook delays real UnixUser replies; credentials are never fabricated.
@@ -130,7 +134,7 @@ func TestPublishedSettingsAuthenticateAndFenceConfigRead(t *testing.T) {
 			if mode == "untrusted" {
 				t.Setenv("NABOS_DEVICE_USER", devicetest.WrongUser(t))
 			}
-			a.publishSettings(ctx) // also used before deviceLoop at startup
+			a.publishSettings(ctx)
 			expectedReads := int32(1)
 			if mode == "untrusted" {
 				expectedReads = 0
@@ -185,6 +189,55 @@ func TestDeviceLoopPinsAllConfigurationReads(t *testing.T) {
 	go func() { defer close(done); a.deviceLoop(ctx) }()
 	t.Cleanup(func() { cancel(); <-done })
 	pynabWait(t, "authenticated config refresh", time.Second, func() bool { return reads.Load() > 0 })
+}
+
+func TestJournalAvailableWhileDeviceConfigReadStalls(t *testing.T) {
+	a := testApp(t)
+	f := appFixture(t, a)
+	installJournalFixture(t, "printf 'boot journal fixture'")
+	reading, release := make(chan struct{}), make(chan struct{})
+	var firstRead sync.Once
+	read := func() (string, device.Settings, *dbus.Error) {
+		firstRead.Do(func() { close(reading) })
+		<-release
+		return "", device.Settings{}, dbus.MakeFailedError(context.DeadlineExceeded)
+	}
+	if err := f.Conn.ExportMethodTable(map[string]interface{}{"Read": read}, device.Path("Config"), device.Interface("Config")); err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.env.HTTPAddr = listener.Addr().String()
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- a.Run(ctx) }()
+	defer func() {
+		close(release)
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	select {
+	case <-reading:
+	case <-time.After(5 * time.Second):
+		t.Fatal("DeviceCore settings read did not start")
+	}
+	client := &http.Client{Timeout: time.Second}
+	pynabWait(t, "journal while DeviceCore settings read is blocked", time.Second, func() bool {
+		resp, err := client.Get("http://" + a.env.HTTPAddr + "/logs")
+		if err != nil {
+			return false
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		return err == nil && resp.StatusCode == http.StatusOK && string(body) == "boot journal fixture"
+	})
 }
 
 func TestMaintenanceResumeAuthenticationFailureNeverUnpausesEngine(t *testing.T) {
