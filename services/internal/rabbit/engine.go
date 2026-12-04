@@ -20,8 +20,10 @@ type request struct {
 	started  chan<- struct{}
 }
 type maintenance struct {
-	blocked bool
-	reply   chan error
+	blocked    bool
+	reply      chan error
+	ctx        context.Context
+	generation uint64
 }
 type settings struct{ locale, network string }
 type setupDone struct{ version uint64 }
@@ -32,10 +34,11 @@ type taskResult struct {
 	left, right  int16
 }
 type activity struct {
-	kind     string
-	cancel   context.CancelFunc
-	feedback atomic.Bool
-	request  *request
+	kind       string
+	generation uint64
+	cancel     context.CancelFunc
+	feedback   atomic.Bool
+	request    *request
 }
 type info struct {
 	id        string
@@ -50,6 +53,7 @@ type Engine struct {
 	res                         resources
 	mu                          sync.RWMutex
 	snapshot                    State
+	hardwareGeneration          uint64
 	initialized, ready, started bool
 	inputs                      chan any
 	done                        chan struct{}
@@ -77,7 +81,7 @@ func New(o Options, h Handlers) *Engine {
 		case e.inputs <- ev:
 		case <-e.done:
 		}
-	})
+	}, h.OnButtonDown)
 	e.snapshot = State{State: "idle", Version: o.Version, Hardware: hardware.Status{Left: -1, Right: -1}}
 	return e
 }
@@ -117,9 +121,14 @@ func (e *Engine) State() (State, bool) {
 func (e *Engine) EventCurrent(ev Event) bool {
 	return e.hw.Current(hardware.Event{Generation: ev.generation})
 }
-func (e *Engine) Ready() bool { e.mu.RLock(); defer e.mu.RUnlock(); return e.ready }
+func (e *Engine) Ready() bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	status, admitted := e.hw.ControlStatus(e.hardwareGeneration)
+	return e.ready && admitted && status.Ready()
+}
 func (e *Engine) publish() {
-	status, online := e.hw.Snapshot()
+	status, admitted := e.hw.ControlStatus(e.hardwareGeneration)
 	s := State{State: e.state, Ears: EarPositions{int(e.left), int(e.right)}, Hardware: status, Version: e.options.Version}
 	if e.task != nil && e.task.request != nil {
 		id := e.task.request.command.ID
@@ -128,7 +137,7 @@ func (e *Engine) publish() {
 	e.mu.Lock()
 	e.snapshot = s
 	e.initialized = true
-	e.ready = online && status.Ready() && !e.blocked && !e.failed && !e.stopping
+	e.ready = admitted && status.Ready() && !e.blocked && !e.failed && !e.stopping
 	e.mu.Unlock()
 	if e.handlers.OnState != nil {
 		e.handlers.OnState(cloneState(s))
@@ -267,7 +276,14 @@ func (e *Engine) SetMaintenance(ctx context.Context, blocked bool) error {
 	if !started {
 		return errors.New("rabbit not started")
 	}
-	m := maintenance{blocked: blocked, reply: make(chan error, 1)}
+	m := maintenance{blocked: blocked, reply: make(chan error, 1), ctx: ctx}
+	if !blocked {
+		generation, err := e.hw.CheckControl(ctx)
+		if err != nil {
+			return err
+		}
+		m.generation = generation
+	}
 	select {
 	case e.inputs <- m:
 	case <-ctx.Done():
@@ -442,7 +458,7 @@ func (e *Engine) command(r *request) {
 		return
 	}
 	if c.Action != Gestalt && c.Action != Cancel {
-		if _, online := e.hw.Snapshot(); !online {
+		if s, admitted := e.hw.ControlStatus(e.hardwareGeneration); !admitted || !s.Ready() {
 			reject(hardware.ErrUnavailable)
 			return
 		}
@@ -555,8 +571,12 @@ func (e *Engine) maintenance(m maintenance) {
 		return
 	}
 	if !m.blocked {
-		s, online := e.hw.Snapshot()
-		if !online || !s.Ready() || e.failed {
+		if err := m.ctx.Err(); err != nil {
+			m.reply <- err
+			return
+		}
+		s, admitted := e.hw.ControlStatus(m.generation)
+		if !admitted || !s.Ready() || e.failed {
 			m.reply <- hardware.ErrUnavailable
 			return
 		}
@@ -587,11 +607,16 @@ func (e *Engine) hardware(ev hardware.Event) {
 	}
 	switch ev.Kind {
 	case "online":
+		e.mu.Lock()
+		e.hardwareGeneration = ev.Generation
+		e.ready = false
+		e.mu.Unlock()
 		for _, r := range e.queue {
 			finish(r, failure(hardware.ErrStale))
 		}
 		e.queue = nil
 		e.onlinePending = true
+		e.detectAt = time.Time{}
 		e.failed = false
 		e.refresh = true
 		e.transition = true
@@ -648,9 +673,9 @@ func (e *Engine) hardware(ev hardware.Event) {
 		}
 	}
 }
-func (e *Engine) launch(kind string, r *request, work func(context.Context) (Result, int16, int16, error)) {
-	ctx, cancel := context.WithCancel(e.hw.Bind(context.Background()))
-	task := &activity{kind: kind, cancel: cancel, request: r}
+func (e *Engine) launch(kind string, generation uint64, r *request, work func(context.Context) (Result, int16, int16, error)) {
+	ctx, cancel := context.WithCancel(hardware.BindGeneration(context.Background(), generation))
+	task := &activity{kind: kind, generation: generation, cancel: cancel, request: r}
 	e.task = task
 	if r != nil {
 		if e.state != "asleep" {
@@ -679,7 +704,12 @@ func (e *Engine) launch(kind string, r *request, work func(context.Context) (Res
 		audioCleanup := e.audio.stop()
 		// An admitted slow-ear movement can outlast its audio.
 		clean, cleanCancel := context.WithTimeout(context.WithoutCancel(ctx), hardware.WorkTimeout)
-		cleanup := errors.Join(audioCleanup, e.hw.WaitEarsIdle(clean), e.all(clean, RGB{}))
+		cleanup := errors.Join(audioCleanup, e.hw.WaitEarsIdle(clean))
+		if kind != "maintenance" {
+			// The separate hardware agent clears LEDs during its reservation.
+			// It may already reject writes when the app reacquires maintenance.
+			cleanup = errors.Join(cleanup, e.all(clean, RGB{}))
+		}
 		cleanCancel()
 		if cleanup != nil {
 			e.hw.DropContext(ctx)
@@ -695,29 +725,30 @@ func (e *Engine) advance() {
 		return
 	}
 	if e.onlinePending {
-		e.audio.resetLoss()
-		_, online := e.hw.Snapshot()
-		if online {
+		_, admitted := e.hw.ControlStatus(e.hardwareGeneration)
+		if admitted {
+			e.audio.resetLoss()
 			e.failed = false
-		}
-		e.onlinePending = false
-		e.publish()
-		if e.handlers.OnOnline != nil {
-			e.handlers.OnOnline()
+			e.onlinePending = false
+			e.publish()
+			if e.handlers.OnOnline != nil {
+				e.handlers.OnOnline()
+			}
 		}
 	}
 	if e.stopping {
 		return
 	}
 	if len(e.controls) > 0 {
-		e.launch("maintenance", nil, func(ctx context.Context) (Result, int16, int16, error) { return Result{}, 0, 0, e.hw.WaitEarsIdle(ctx) })
+		e.launch("maintenance", e.hw.Generation(), nil, func(context.Context) (Result, int16, int16, error) { return Result{}, 0, 0, nil })
 		return
 	}
 	if e.blocked || e.failed {
 		return
 	}
-	s, online := e.hw.Snapshot()
-	if !online || !s.Ready() {
+	generation := e.hardwareGeneration
+	s, admitted := e.hw.ControlStatus(generation)
+	if !admitted || !s.Ready() {
 		return
 	}
 	e.sweep()
@@ -726,7 +757,7 @@ func (e *Engine) advance() {
 			return
 		}
 		e.detectAt = time.Time{}
-		e.launch("detect", nil, func(ctx context.Context) (Result, int16, int16, error) {
+		e.launch("detect", generation, nil, func(ctx context.Context) (Result, int16, int16, error) {
 			l, r, err := e.hw.ReadEars(ctx, true)
 			return Result{}, l, r, err
 		})
@@ -765,7 +796,7 @@ func (e *Engine) advance() {
 			e.publish()
 		} else {
 			c := r.command
-			e.launch("job", r, func(ctx context.Context) (Result, int16, int16, error) {
+			e.launch("job", generation, r, func(ctx context.Context) (Result, int16, int16, error) {
 				switch c.Action {
 				case Play, Message:
 					return Result{}, 0, 0, e.sequence(ctx, c)
@@ -796,7 +827,7 @@ func (e *Engine) advance() {
 	e.rfid = false
 	infos := append([]info(nil), e.infos...)
 	indicator := e.indicator
-	e.launch("background", nil, func(ctx context.Context) (Result, int16, int16, error) {
+	e.launch("background", generation, nil, func(ctx context.Context) (Result, int16, int16, error) {
 		run := func() error {
 			if rfid {
 				if err := e.feedback(ctx, true); err != nil {
@@ -888,7 +919,7 @@ func (e *Engine) completed(done taskResult) {
 		}
 		e.controls = nil
 	}
-	if task.kind == "detect" && err == nil {
+	if task.kind == "detect" && err == nil && task.generation == e.hardwareGeneration && task.generation == e.hw.Generation() {
 		var l, r *uint8
 		if done.left >= 0 && done.left <= 16 {
 			v := uint8(done.left)
@@ -901,7 +932,7 @@ func (e *Engine) completed(done taskResult) {
 			r = &v
 		}
 		if e.handlers.OnEvent != nil {
-			e.handlers.OnEvent(Event{generation: e.hw.Generation(), Kind: "ears", Left: l, Right: r})
+			e.handlers.OnEvent(Event{generation: task.generation, Kind: "ears", Left: l, Right: r})
 		}
 		e.refresh = true
 	}

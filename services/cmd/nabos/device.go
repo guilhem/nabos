@@ -57,20 +57,20 @@ func (m *maintenanceAgent) Acquire(sender dbus.Sender, operation string) (string
 			return "", dbus.MakeFailedError(errors.New("media busy"))
 		}
 	}
-	state, online := m.app.rabbit.State()
+	state, initialized := m.app.rabbit.State()
 	m.app.mu.Lock()
 	busy := m.app.interaction != nil || m.app.radioCancel != nil || m.app.mediaCancel != nil
 	m.app.mu.Unlock()
-	if !online || !m.app.rabbit.Ready() || !state.HardwareReady() || busy || state.Playing != nil || state.State != "idle" && state.State != "asleep" {
+	if !initialized || busy || state.Playing != nil || state.State != "idle" && state.State != "asleep" {
 		if acquired {
 			<-m.app.mediaGate
 		}
-		return "", dbus.MakeFailedError(errors.New("rabbit busy or hardware offline"))
+		return "", dbus.MakeFailedError(errors.New("rabbit not idle"))
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), device.Timeout)
 	defer cancel()
-	// Holding the app gate alone does not stop idle animations or queued ears.
-	// Keep both gates closed if quiescence cannot be confirmed.
+	// Product readiness can fail with stationary ears. The engine must still
+	// prove quiescence before we acknowledge our reservation.
 	m.held, m.operation, m.owner = true, operation, string(sender)
 	if err := m.app.rabbit.SetMaintenance(ctx, true); err != nil {
 		m.recovering = true
