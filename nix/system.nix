@@ -147,7 +147,6 @@ in
   boot.loader.grub.enable = false;
   boot.loader.systemd-boot.enable = false;
   boot.loader.external = { enable = true; installHook = pkgs.writeShellScript "nabos-image-bootloader" "exit 0"; };
-  boot.initrd.systemd.enable = true;
   # U-Boot supplies root= for the selected slot, never root=fstab or a fixed p2.
   boot.initrd.systemd.root = null;
   boot.initrd.checkJournalingFS = false;
