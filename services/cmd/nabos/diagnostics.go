@@ -62,12 +62,14 @@ func (d *setupDiagnostics) recordLocked(kind, detail string) {
 	slog.Info("setup diagnostic", "event", kind, "detail", detail, "uptime_ms", event.ms)
 }
 
-func (d *setupDiagnostics) observeButton(available bool) {
+func (d *setupDiagnostics) observeButton(available, known bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	state := "unavailable"
-	if available {
+	state := "unknown"
+	if known && available {
 		state = "available"
+	} else if known {
+		state = "unavailable"
 	}
 	if d.button != state {
 		d.button = state
@@ -142,6 +144,7 @@ func (d *setupDiagnostics) setupEvent(event string) {
 func (a *App) diagnosticReport(s network.Status, p web.PresenceStatus, wifiConfirmation string) string {
 	a.diagnostics.mu.Lock()
 	hotspotAt, wifiConfirmed, wifiPhase := a.diagnostics.hotspotAt, a.diagnostics.wifiConfirmed, a.diagnostics.wifiPhase
+	button := a.diagnostics.button
 	setupInterruption, setupResult := a.diagnostics.setupInterruption, a.diagnostics.setupResult
 	events, discarded := append([]diagnosticEvent(nil), a.diagnostics.events...), a.diagnostics.discarded
 	a.diagnostics.mu.Unlock()
@@ -168,14 +171,7 @@ func (a *App) diagnosticReport(s network.Status, p web.PresenceStatus, wifiConfi
 		wifiPhase = s.Phase
 	}
 	fmt.Fprintf(&report, "Dernière phase Wi-Fi : %s\n", diagnosticLabel(wifiPhase, wifiPhaseLabels))
-	button := "inconnu"
-	if state, initialized := a.rabbit.State(); initialized {
-		button = "indisponible"
-		if state.Hardware.Button {
-			button = "disponible"
-		}
-	}
-	fmt.Fprintf(&report, "Bouton : %s\n", button)
+	fmt.Fprintf(&report, "Bouton : %s\n", diagnosticLabel(button, buttonLabels))
 	if p.State != "" {
 		fmt.Fprintf(&report, "Confirmation du mot de passe : %s\n", diagnosticLabel(p.State, presenceLabels))
 	}
@@ -218,6 +214,8 @@ func diagnosticLabel(value string, labels map[string]string) string {
 var networkLabels = map[string]string{
 	"hotspot": "hotspot", "client": "client Wi-Fi connecté", "reconnecting": "reconnexion", "unavailable": "indisponible",
 }
+
+var buttonLabels = map[string]string{"available": "disponible", "unavailable": "indisponible"}
 
 var wifiPhaseLabels = map[string]string{
 	"connecting": "connexion en cours", "succeeded": "connexion réussie", "failed": "connexion échouée", "cancelled": "tentative annulée",

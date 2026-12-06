@@ -114,9 +114,10 @@ type Options struct {
 	Version    string
 }
 type Handlers struct {
-	OnState  func(State)
-	OnEvent  func(Event)
-	OnOnline func()
+	OnState      func(State)
+	OnEvent      func(Event)
+	OnOnline     func()
+	OnButtonDown func(uint64)
 }
 
 const streamingURN = "urn:x-chor:streaming"

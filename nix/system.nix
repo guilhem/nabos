@@ -42,7 +42,6 @@ let
     export PATH=${lib.makeBinPath [ pkgs.coreutils ]}
     ${builtins.readFile (rootfs + "/usr/lib/nabos/rauc-post-install")}
   '';
-  ledDevices = map (index: "sys-class-leds-multi:indicator\\x2d${toString index}.device") (lib.range 0 4);
   dbusPolicies = pkgs.runCommand "nabos-dbus-policies" { } ''
     mkdir -p $out/share/dbus-1/system.d
     cp ${rootfs}/etc/dbus-1/system.d/io.github.guilhem.*.conf $out/share/dbus-1/system.d/
@@ -223,7 +222,8 @@ in
       description = "Nabaztag application (states, media, choreography, HTTP :80)";
       wantedBy = [ "multi-user.target" ];
       wants = [ "device-core.service" "nab-hardware.service" ];
-      after = [ "systemd-tmpfiles-setup.service" "device-core.service" "nab-hardware.service" ];
+      requires = [ "dbus.socket" ];
+      after = [ "systemd-tmpfiles-setup.service" "dbus.socket" ];
       environment = {
         XDG_RUNTIME_DIR = "/run/nabos";
         HOME = "/data/nabos";
@@ -253,9 +253,9 @@ in
     nab-hardware = {
       description = "Nabaztag hardware (D-Bus)";
       wantedBy = [ "multi-user.target" ];
-      requires = [ "dbus.socket" "dev-i2c\\x2d1.device" ] ++ ledDevices;
+      requires = [ "dbus.socket" "dev-gpiochip0.device" ];
       wants = [ "device-core.service" ];
-      after = ledDevices ++ [ "systemd-tmpfiles-setup.service" "tagtagtag-mixerd.service" "device-core.service" "dbus.socket" "dev-i2c\\x2d1.device" ];
+      after = [ "systemd-tmpfiles-setup.service" "dbus.socket" "dev-gpiochip0.device" ];
       environment.HOME = "/run/nab-hardware";
       serviceConfig = {
         Type = "notify"; NotifyAccess = "main";

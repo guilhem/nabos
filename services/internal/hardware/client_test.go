@@ -19,7 +19,7 @@ func TestWireTypesAndDriverBoundary(t *testing.T) {
 	if got := dbus.SignatureOf(tag.Removed, tag.Tech, tag.UID, tag.Support, tag.Locked, tag.Formatted, tag.Picture, tag.App, tag.Data).String(); got != "bsaysbbyyay" {
 		t.Fatal("tag wire", got)
 	}
-	client := New(nil)
+	client := New(nil, nil)
 	ctx := context.Background()
 	for _, colors := range [][]Color{{{Index: 5}}, {{Index: 1}, {Index: 1}}, make([]Color, 6)} {
 		if err := client.SetLeds(ctx, colors); err == nil || errors.Is(err, ErrUnavailable) {

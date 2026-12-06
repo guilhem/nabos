@@ -3,11 +3,11 @@
     "bcm2835-ws2812": {
       "flake": false,
       "locked": {
-        "lastModified": 1792014176,
-        "narHash": "sha256-3UUMga+bzu1lim+9WPdBv1FAO1G7IjlvvIT9gaZfrKQ=",
+        "lastModified": 1796576420,
+        "narHash": "sha256-nyFrDtoEY59LkQ7QvtuU2D/42BPcCe2TcftJcnWt+uM=",
         "owner": "guilhem",
         "repo": "bcm2835-ws2812",
-        "rev": "ed3ed5fe2b4e3e9ac8535fd1e61e8479d4efebae",
+        "rev": "50dcb6a52a37312f955c5dd4893f80d7fc664bca",
         "type": "github"
       },
       "original": {

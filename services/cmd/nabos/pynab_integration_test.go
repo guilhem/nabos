@@ -47,8 +47,9 @@ type nativeFixture struct {
 	observed chan appEvent
 }
 
-func (f *nativeFixture) Claim() *dbus.Error   { return nil }
-func (f *nativeFixture) Release() *dbus.Error { return nil }
+func (f *nativeFixture) Claim() *dbus.Error        { return nil }
+func (f *nativeFixture) Release() *dbus.Error      { return nil }
+func (f *nativeFixture) CheckControl() *dbus.Error { return nil }
 func (f *nativeFixture) SetLeds(v []hardware.Color) *dbus.Error {
 	f.mu.Lock()
 	f.leds++
@@ -243,7 +244,7 @@ func startNativeDispatch(t *testing.T, a *App, dispatch func(appEvent)) *nativeF
 		}
 	}
 	a.env.SoundsDirs = []string{root}
-	a.rabbit = rabbit.New(rabbit.Options{SoundsDirs: []string{root}, ChorDirs: []string{root}}, rabbit.Handlers{OnState: a.onState, OnEvent: func(e rabbit.Event) {
+	a.rabbit = rabbit.New(rabbit.Options{SoundsDirs: []string{root}, ChorDirs: []string{root}}, rabbit.Handlers{OnState: a.onState, OnButtonDown: a.onButtonDown, OnEvent: func(e rabbit.Event) {
 		event := appEvent{Event: e, received: time.Now()}
 		if dispatch != nil {
 			dispatch(event)

@@ -153,6 +153,9 @@ impl Hardware {
         if s.draining || s.maintenance.blocked() || claim.cancel.is_cancelled() {
             return Err(failed("hardware-quiescing-or-maintenance"));
         }
+        if !self.hw.ears.healthy() {
+            return Err(failed("ear-motor-safety-unconfirmed"));
+        }
         Ok(claim.cancel.clone())
     }
     async fn admission(
@@ -429,6 +432,17 @@ impl Api {
         self.0.invalidate(true);
         self.0.wait_quiet().await
     }
+
+    async fn check_control(
+        &self,
+        #[zbus(connection)] bus: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> fdo::Result<()> {
+        let owner = sender(&header)?;
+        authorize(bus, &owner).await?;
+        self.0.token(&owner).map(|_| ())
+    }
+
     async fn set_leds(
         &self,
         colors: Vec<(u8, u8, u8, u8)>,
@@ -608,7 +622,7 @@ impl Api {
             control: control.clone(),
             reply,
         };
-        let submitted = self.0.hw.rfid.as_ref().map(|r| r.start(req));
+        let submitted = self.0.hw.rfid.get().map(|r| r.start(req));
         tokio::spawn(async move {
             let outcome = match submitted {
                 None => "no-reader",

@@ -66,6 +66,7 @@ enum Phase {
     Correcting {
         direction: i16,
     },
+    Missing,
     Broken,
 }
 
@@ -133,7 +134,11 @@ impl Fsm {
     }
 
     fn busy(&self) -> bool {
-        !matches!(self.phase, Phase::Idle | Phase::Off | Phase::Broken)
+        !matches!(self.phase, Phase::Idle | Phase::Off) && !self.failed()
+    }
+
+    fn failed(&self) -> bool {
+        matches!(self.phase, Phase::Missing | Phase::Broken)
     }
 
     fn direction(&self) -> i16 {
@@ -151,6 +156,7 @@ impl Fsm {
         match self.phase {
             Phase::Off => "off",
             Phase::Calibration { .. } | Phase::Validate { .. } => "initializing",
+            Phase::Missing => "missing",
             Phase::Broken => "broken",
             _ => "ok",
         }
@@ -387,7 +393,7 @@ impl Fsm {
 
 struct Gpio {
     motors: Request,
-    encoder: Request,
+    encoder: Option<Request>,
     lines: [u32; 2],
     input: u32,
     direction: i16,
@@ -453,23 +459,29 @@ enum Backend {
         direction: i16,
         next: Option<Duration>,
         seqno: u32,
+        stalled: bool,
+        #[cfg(test)]
+        fail_off: Option<Arc<AtomicBool>>,
     },
 }
 
 impl Backend {
-    fn open(index: usize, sim: bool, chip: &str) -> Result<Self, String> {
+    fn open(index: usize, sim: bool, stalled: bool, chip: &str) -> Result<Self, String> {
         if sim {
             return Ok(Self::Sim {
                 physical: 0,
                 direction: 0,
                 next: None,
                 seqno: 0,
+                stalled,
+                #[cfg(test)]
+                fail_off: None,
             });
         }
         let (input, lines) = PINS[index];
         let motors = outputs(chip, &lines)?;
         verify(&motors, &motor_values(&lines, 0))?;
-        let encoder = Request::builder()
+        let encoder = match Request::builder()
             .on_chip(chip)
             .with_consumer("nab-hardware-ears")
             .with_line(input)
@@ -477,7 +489,13 @@ impl Backend {
             .with_edge_detection(EdgeDetection::FallingEdge)
             .with_event_clock(EventClock::Monotonic)
             .request()
-            .map_err(|e| e.to_string())?;
+        {
+            Ok(encoder) => Some(encoder),
+            Err(e) => {
+                warn!("ear {index} encoder GPIO: {e}");
+                None
+            }
+        };
         Ok(Self::Gpio(Gpio {
             motors,
             encoder,
@@ -509,11 +527,13 @@ impl Backend {
                 physical,
                 direction: old,
                 next,
+                stalled,
                 ..
             } => {
                 if *old != direction {
                     *old = direction;
-                    *next = (direction != 0).then(|| monotonic() + sim_delta(*physical, direction));
+                    *next = (direction != 0 && !*stalled)
+                        .then(|| monotonic() + sim_delta(*physical, direction));
                 }
             }
         }
@@ -525,11 +545,37 @@ impl Backend {
             Self::Gpio(g) => {
                 verify(&g.motors, &motor_values(&g.lines, g.direction))?;
                 g.encoder
+                    .as_ref()
+                    .ok_or("ear-encoder-unavailable")?
                     .value(g.input)
                     .map(|v| v == Value::Active)
                     .map_err(|e| e.to_string())
             }
             Self::Sim { .. } => Ok(false),
+        }
+    }
+
+    fn check_off(&self) -> Result<(), String> {
+        match self {
+            Self::Gpio(g) => verify(&g.motors, &motor_values(&g.lines, 0)),
+            Self::Sim {
+                direction,
+                #[cfg(test)]
+                fail_off,
+                ..
+            } => {
+                #[cfg(test)]
+                if fail_off
+                    .as_ref()
+                    .is_some_and(|fail| fail.load(Ordering::Acquire))
+                {
+                    return Err("ear-motor-readback".into());
+                }
+                if *direction != 0 {
+                    return Err("ear-motor-readback".into());
+                }
+                Ok(())
+            }
         }
     }
 
@@ -541,15 +587,26 @@ impl Backend {
                     .set_values(&motor_values(&g.lines, 0))
                     .map_err(|e| e.to_string())?;
                 g.direction = 0;
-                verify(&g.motors, &motor_values(&g.lines, 0))
             }
             Self::Sim {
                 direction, next, ..
             } => {
                 *direction = 0;
                 *next = None;
-                Ok(())
             }
+        }
+        self.check_off()
+    }
+
+    fn pending(&self) -> Result<bool, String> {
+        match self {
+            Self::Gpio(g) => g
+                .encoder
+                .as_ref()
+                .ok_or("ear-encoder-unavailable")?
+                .has_edge_event()
+                .map_err(|e| e.to_string()),
+            Self::Sim { .. } => Ok(false),
         }
     }
 
@@ -557,13 +614,13 @@ impl Backend {
     fn poll(&mut self) -> Result<Option<(Duration, u32)>, String> {
         match self {
             Self::Gpio(g) => {
-                if !g.encoder.wait_edge_event(POLL).map_err(|e| e.to_string())? {
+                let encoder = g.encoder.as_ref().ok_or("ear-encoder-unavailable")?;
+                if !encoder.wait_edge_event(POLL).map_err(|e| e.to_string())? {
                     return Ok(None);
                 }
                 // gpiocdev 0.7's single-event convenience method can consume
                 // several events. Capacity one leaves every later edge queued.
-                let e = g
-                    .encoder
+                let e = encoder
                     .new_edge_event_buffer(1)
                     .read_event()
                     .map_err(|e| e.to_string())?;
@@ -577,6 +634,7 @@ impl Backend {
                 direction,
                 next,
                 seqno,
+                ..
             } => {
                 let now = monotonic();
                 if let Some(at) = *next {
@@ -627,10 +685,11 @@ pub struct Ear {
 }
 
 impl Ear {
-    fn open(index: usize, sim: bool, chip: &str, events: Tx) -> Self {
+    fn open(index: usize, sim: bool, stalled: bool, chip: &str, events: Tx) -> Self {
+        let mut fsm = Fsm::new(sim && !stalled);
         let shared = Arc::new(Mutex::new(Shared {
-            pos: sim.then_some(0),
-            status: if sim { "ok" } else { "off" },
+            pos: fsm.pos,
+            status: fsm.status(),
             checked: Instant::now(),
             stopped: false,
             off_error: None,
@@ -645,20 +704,27 @@ impl Ear {
             control,
             thread: None,
         };
-        let backend = match Backend::open(index, sim, chip) {
+        let backend = match Backend::open(index, sim, stalled, chip) {
             Ok(backend) => backend,
             Err(e) => {
-                warn!("ear {index} GPIO: {e}");
-                ear.shared.lock().unwrap().status = "missing";
+                warn!("ear {index} motor GPIO: {e}");
+                let mut shared = ear.shared.lock().unwrap();
+                shared.status = "missing";
+                shared.off_error = Some(e);
+                drop(shared);
                 return ear;
             }
         };
+        if matches!(&backend, Backend::Gpio(g) if g.encoder.is_none()) {
+            fsm.phase = Phase::Missing;
+            publish(&ear.shared, &fsm, true);
+        }
         let (tx, rx) = mpsc::channel();
         let sh = ear.shared.clone();
         let ctl = ear.control.clone();
         match std::thread::Builder::new()
             .name(format!("ear-{index}"))
-            .spawn(move || worker(index, backend, Fsm::new(sim), rx, sh, ctl, events))
+            .spawn(move || worker(index, backend, fsm, rx, sh, ctl, events))
         {
             Ok(handle) => {
                 ear.thread = Some(handle.thread().clone());
@@ -755,7 +821,7 @@ fn fault(
     shared: &Mutex<Shared>,
     error: String,
 ) {
-    let first_fault = !matches!(fsm.phase, Phase::Broken);
+    let first_fault = !fsm.failed();
     fsm.fail();
     // Stop before logging: a blocked journal/stderr must not keep motors on.
     let off_error = backend.off().err();
@@ -764,6 +830,9 @@ fn fault(
         s.pos = None;
         s.status = "broken";
         s.off_error = off_error.clone();
+        if off_error.is_none() {
+            s.checked = Instant::now();
+        }
     }
     if first_fault {
         error!("ear {index}: {error}");
@@ -799,31 +868,37 @@ fn worker(
         }
         // A fault may have failed its first emergency off write. Retry low,
         // never accept readback of the old running direction as healthy.
-        if matches!(fsm.phase, Phase::Broken) {
+        let high = if fsm.failed() {
             if let Some(reply) = query.take() {
                 let _ = reply.send(None);
             }
             if let Err(e) = backend.off() {
+                shared.lock().unwrap().off_error = Some(e);
                 publish(&shared, &fsm, false);
                 reject_one(&rx);
-                shared.lock().unwrap().off_error = Some(e);
                 std::thread::park_timeout(POLL);
                 continue;
             }
-            shared.lock().unwrap().off_error = None;
-        }
-        let high = match backend.check() {
-            Ok(high) => high,
-            Err(e) => {
-                fault(index, &mut backend, &mut fsm, &shared, e);
-                // Failed controls must not refresh worker health.
-                publish(&shared, &fsm, false);
-                if let Some(reply) = query.take() {
-                    let _ = reply.send(None);
+            {
+                let mut s = shared.lock().unwrap();
+                s.off_error = None;
+                s.checked = Instant::now();
+            }
+            false
+        } else {
+            match backend.check() {
+                Ok(high) => high,
+                Err(e) => {
+                    fault(index, &mut backend, &mut fsm, &shared, e);
+                    // Failed controls must not refresh worker health.
+                    publish(&shared, &fsm, false);
+                    if let Some(reply) = query.take() {
+                        let _ = reply.send(None);
+                    }
+                    reject_one(&rx);
+                    std::thread::park_timeout(POLL);
+                    continue;
                 }
-                reject_one(&rx);
-                std::thread::park_timeout(POLL);
-                continue;
             }
         };
         if fsm.manual(high) {
@@ -844,9 +919,10 @@ fn worker(
             }
             // Do not admit a new command until pending idle/manual edges have
             // been processed; they cannot be replayed as the new movement.
-            let pending = match &backend {
-                Backend::Gpio(g) => g.encoder.has_edge_event().map_err(|e| e.to_string()),
-                Backend::Sim { .. } => Ok(false),
+            let pending = if fsm.failed() {
+                Ok(false)
+            } else {
+                backend.pending()
             };
             match pending {
                 Err(e) => fault(index, &mut backend, &mut fsm, &shared, e),
@@ -897,11 +973,14 @@ fn worker(
                                 }
                             }
                             Req::Idle(reply) => {
-                                let _ = reply.send(if available {
-                                    Ok(())
+                                let result = if available || fsm.failed() {
+                                    backend.check_off().inspect_err(|e| {
+                                        fault(index, &mut backend, &mut fsm, &shared, e.clone());
+                                    })
                                 } else {
                                     Err("ear-unavailable".into())
-                                });
+                                };
+                                let _ = reply.send(result);
                             }
                         }
                     }
@@ -915,6 +994,10 @@ fn worker(
             }
         }
         publish(&shared, &fsm, true);
+        if fsm.failed() {
+            std::thread::park_timeout(POLL);
+            continue;
+        }
         match backend.poll() {
             Ok(Some((at, seqno))) => {
                 // Recheck urgent stop even if poll never sleeps under a flood.
@@ -973,23 +1056,30 @@ pub struct Ears {
 
 impl Ears {
     pub fn open(sim: bool, chip: &str, events: Tx) -> Self {
+        let stalled = if sim {
+            std::env::var("NABOS_SIMULATE_STALLED_EAR")
+                .ok()
+                .and_then(|index| index.parse::<usize>().ok())
+        } else {
+            None
+        };
         Self {
             ears: [
-                Ear::open(0, sim, chip, events.clone()),
-                Ear::open(1, sim, chip, events),
+                Ear::open(0, sim, stalled == Some(0), chip, events.clone()),
+                Ear::open(1, sim, stalled == Some(1), chip, events),
             ],
         }
     }
 
     /// Nonblocking and idempotent. Real calibration is performed by the workers.
     pub fn start(&self) -> Result<(), String> {
-        for e in &self.ears {
-            if e.tx.is_none()
-                || e.control.stop.load(Ordering::Acquire)
-                || matches!(e.shared.lock().unwrap().status, "missing" | "broken")
-            {
-                return Err("ear-unavailable".into());
-            }
+        if !self.healthy()
+            || self
+                .ears
+                .iter()
+                .any(|e| e.control.stop.load(Ordering::Acquire))
+        {
+            return Err("ear-motor-safety-unconfirmed".into());
         }
         for e in &self.ears {
             e.control.start.store(true, Ordering::Release);
@@ -1075,10 +1165,8 @@ impl Ears {
     }
 
     pub async fn wait_idle(&self) -> Result<(), String> {
-        for e in &self.ears {
-            e.idle().await?;
-        }
-        Ok(())
+        let (left, right) = tokio::join!(self.ears[0].idle(), self.ears[1].idle());
+        left.and(right)
     }
 
     pub async fn positions(&self, detect: bool, cancel: Cancel) -> (Option<u8>, Option<u8>) {
@@ -1290,6 +1378,8 @@ mod tests {
                 direction: 1,
                 next: Some(start),
                 seqno: 0,
+                stalled: false,
+                fail_off: None,
             };
             let shared = Mutex::new(Shared {
                 pos: Some(0),
@@ -1449,6 +1539,93 @@ mod tests {
 mod worker_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn missing_encoder_requires_motor_readback_and_cannot_move() {
+        let (events, _) = tokio::sync::mpsc::unbounded_channel();
+        let mut fsm = Fsm::new(false);
+        fsm.phase = Phase::Missing;
+        let shared = Arc::new(Mutex::new(Shared {
+            pos: None,
+            status: fsm.status(),
+            checked: Instant::now(),
+            stopped: false,
+            off_error: None,
+        }));
+        let control = Arc::new(Control {
+            start: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+        });
+        let fail_off = Arc::new(AtomicBool::new(true));
+        let backend = Backend::Sim {
+            physical: 0,
+            direction: 0,
+            next: None,
+            seqno: 0,
+            stalled: false,
+            fail_off: Some(fail_off.clone()),
+        };
+        let (tx, rx) = mpsc::channel();
+        let sh = shared.clone();
+        let ctl = control.clone();
+        let ev = events.clone();
+        let thread = std::thread::spawn(move || worker(1, backend, fsm, rx, sh, ctl, ev));
+        let ears = Ears {
+            ears: [
+                Ear::open(0, true, false, "unused", events),
+                Ear {
+                    tx: Some(tx),
+                    shared,
+                    control,
+                    thread: Some(thread.thread().clone()),
+                },
+            ],
+        };
+        assert!(ears.wait_idle().await.is_err());
+        assert!(!ears.healthy());
+        assert!(ears.start().is_err());
+        fail_off.store(false, Ordering::Release);
+        tokio::time::timeout(SHUTDOWN_TIMEOUT, async {
+            while ears.wait_idle().await.is_err() {}
+        })
+        .await
+        .unwrap();
+        assert!(ears.healthy());
+        ears.start().unwrap();
+        assert_eq!(ears.status(1), "missing");
+        assert!(ears.go(1, 3, false, Cancel::default()).await.is_err());
+        ears.step(0, 3, false, Cancel::default()).await.unwrap();
+        ears.wait_idle().await.unwrap();
+        assert_eq!(ears.snapshot(), (3, -1));
+        ears.shutdown().await.unwrap();
+        thread.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn stopped_after_calibration_timeout_is_quiet_but_position_stays_unavailable() {
+        let (events, _) = tokio::sync::mpsc::unbounded_channel();
+        let ears = Ears {
+            ears: [
+                Ear::open(0, true, true, "unused", events.clone()),
+                Ear::open(1, true, false, "unused", events),
+            ],
+        };
+        let started = Instant::now();
+        ears.start().unwrap();
+        tokio::time::timeout(NO_EDGE + Duration::from_secs(2), ears.wait_idle())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(started.elapsed() >= NO_EDGE);
+        assert_eq!(ears.status(0), "broken");
+        assert!(ears.healthy());
+        assert!(ears.step(0, 2, false, Cancel::default()).await.is_err());
+        assert_eq!(
+            ears.positions(true, Cancel::default()).await,
+            (None, Some(0))
+        );
+        ears.shutdown().await.unwrap();
+    }
+
     #[test]
     fn worker_requires_start_then_calibrates_and_stops_before_exit() {
         let shared = Arc::new(Mutex::new(Shared {
@@ -1471,6 +1648,8 @@ mod worker_tests {
             direction: 0,
             next: None,
             seqno: 0,
+            stalled: false,
+            fail_off: None,
         };
         let worker =
             std::thread::spawn(move || worker(0, backend, Fsm::new(false), rx, sh, ctl, events));
@@ -1524,6 +1703,8 @@ mod worker_tests {
             direction: 0,
             next: None,
             seqno: 0,
+            stalled: false,
+            fail_off: None,
         };
         let mut fsm = Fsm::new(true);
         fsm.pos = None;
