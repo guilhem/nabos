@@ -96,6 +96,8 @@ in
     });
     # Orc's documentation generators cannot run during cross compilation.
     orc = previous.orc.override { buildDevDoc = false; };
+    # NabOS is headless; SDL's desktop input method is unused.
+    sdl3 = previous.sdl3.override { ibusSupport = false; };
   } // lib.optionalAttrs previous.stdenv.hostPlatform.isAarch32 {
     # Omit unused RDMA capture that fails ARMv6 cross builds.
     libpcap = previous.libpcap.override { withRdma = false; };
