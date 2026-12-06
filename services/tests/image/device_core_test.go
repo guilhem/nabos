@@ -15,6 +15,7 @@ func TestHardwareDeviceAccessRules(t *testing.T) {
 	i2cRule := `SUBSYSTEM=="i2c-dev", KERNEL=="i2c-1", GROUP:="nab-hardware", MODE:="0660", TAG+="systemd"`
 	for _, rule := range []string{
 		`SUBSYSTEM=="gpio", KERNEL=="gpiochip*", GROUP="gpio", MODE="0660"`,
+		`SUBSYSTEM=="gpio", KERNEL=="gpiochip0", TAG+="systemd", ENV{SYSTEMD_WANTS}+="nab-hardware.service"`,
 		i2cRule,
 	} {
 		if !strings.Contains(udev, rule+"\n") {

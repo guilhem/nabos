@@ -206,13 +206,20 @@ def generated_unit_contracts(system_units, user_units):
     require(not unit_values(system_units, 'nab-hardware', 'BusName'), 'Hardware must report readiness itself')
     stop = shlex.split(unit_values(system_units, 'nab-hardware', 'ExecStopPost')[-1])
     require(stop == unit_command(system_units, 'nab-hardware') + ['--stop-hardware'], 'Hardware cleanup command')
-    ready = {r'dev-i2c\x2d1.device', 'dbus.socket'} | {
-        rf'sys-class-leds-multi:indicator\x2d{i}.device' for i in range(5)}
     for key in ('Requires', 'After'):
-        require(ready <= words('nab-hardware', key, section='Unit'), 'Hardware readiness ' + key)
+        require({'dbus.socket', 'dev-gpiochip0.device'} <= words('nab-hardware', key, section='Unit'),
+                'GPIO owner must start after udev ' + key)
+        require('dbus.socket' in words('nabos', key, section='Unit'), 'Application system bus ' + key)
+    for name in ('nab-hardware', 'nabos'):
+        for key in ('After', 'Requires', 'BindsTo'):
+            dependencies = words(name, key, section='Unit')
+            require(not any(dep.endswith('.device') and dep != 'dev-gpiochip0.device' for dep in dependencies),
+                    name + ' waits for an unrelated peripheral')
+            require(not dependencies & {'tagtagtag-mixerd.service', 'device-core.service', 'nab-hardware.service'},
+                    name + ' waits for another hardware service')
+            if name == 'nabos':
+                require('dev-gpiochip0.device' not in dependencies, 'Web diagnostics must start without GPIO')
     for name, dependencies in {
-        'nab-hardware': {'device-core.service', 'tagtagtag-mixerd.service'},
-        'nabos': {'device-core.service', 'nab-hardware.service'},
         'device-core': {'user@1004.service', 'NetworkManager.service', 'rauc.service'},
         'nabos-health': {'device-core.service', 'nab-hardware.service', 'nabos.service', 'user@1004.service'},
     }.items():

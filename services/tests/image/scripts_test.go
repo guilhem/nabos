@@ -313,6 +313,7 @@ type healthCase struct {
 	healthyAfter        int
 	own, other, otherFS string
 	sinks, sources      string
+	audioStalls         bool
 	mounts              map[string]string
 	raucFails           bool // mark-good fails
 	stuck               bool // never healthy: stop the check after a few seconds
@@ -362,6 +363,12 @@ func checkHealth(t *testing.T, c healthCase) (string, []string, string) {
 	write(t, counter, "0")
 	write(t, filepath.Join(tmp, "sinks"), c.sinks)
 	write(t, filepath.Join(tmp, "sources"), c.sources)
+	pactl := `[ "$XDG_RUNTIME_DIR $LC_ALL $1" = "/run/user/1004 C list" ] && cat ` + tmp + "/$2"
+	healthTimeout := "2"
+	if c.audioStalls {
+		pactl += `; [ "$2" != sources ] || exec sleep 60`
+		healthTimeout = "0" // Exercise one real five-second probe before the reboot decision.
+	}
 	cases := ""
 	for k, v := range c.mounts {
 		cases += k + ") echo \"" + v + "\";; "
@@ -380,9 +387,9 @@ esac`, c.deviceInactive, c.hardwareInactive, c.appInactive),
 *) exit 1 ;;
 esac`, !c.deviceUnready, !c.hardwareUnready),
 		"curl": fmt.Sprintf("n=$(($(cat %s) + 1)); echo $n > %s; [ $n -gt %d ]", counter, counter, c.healthyAfter),
-		// runuser -u nab-audio -- env ... pactl list KIND
+		// runuser -u nab-audio -- COMMAND
 		"runuser": `[ "$1 $2 $3" = "-u nab-audio --" ] || exit 1; shift 3; exec "$@"`,
-		"pactl":   `[ "$XDG_RUNTIME_DIR $LC_ALL $1" = "/run/user/1004 C list" ] && cat ` + tmp + "/$2",
+		"pactl":   pactl,
 		// findmnt -n -o COLUMNS --mountpoint PATH
 		"findmnt":     `eval "p=\$$#"; [ "$3" != OPTIONS ] || p="$p:options"; case $p in ` + cases + "*) exit 1;; esac",
 		"rauc":        fmt.Sprintf("exit %d", map[bool]int{false: 0, true: 1}[c.raucFails]),
@@ -399,7 +406,7 @@ esac`, !c.deviceUnready, !c.hardwareUnready),
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "sh", health)
 	cmd.WaitDelay = 2 * time.Second
-	cmd.Env = append(os.Environ(), fake.env("NABOS_CMDLINE="+cmdline, "NABOS_HEALTH_TIMEOUT=2",
+	cmd.Env = append(os.Environ(), fake.env("NABOS_CMDLINE="+cmdline, "NABOS_HEALTH_TIMEOUT="+healthTimeout,
 		"NABOS_HEALTH_INTERVAL=1", "NABOS_PERSIST_LIB="+persistLib, "NABOS_BOOT_HEALTH="+marker)...)
 	out, _ := cmd.Output()
 	if ctx.Err() != nil && !c.stuck {
@@ -516,6 +523,14 @@ func TestHealth(t *testing.T) {
 	check("monitor is not a microphone", func(t *testing.T) {
 		_, calls, _ := checkHealth(t, healthCase{sources: nullMonitor + wm8960Monitor})
 		confirmed(t, calls, false)
+	})
+	check("timed out audio probe cannot confirm a slot from partial output", func(t *testing.T) {
+		out, calls, marker := checkHealth(t, healthCase{audioStalls: true})
+		if !slices.Contains(calls, "pactl list sources") || !strings.Contains(out, "no tagtagtag-sound capture source") || marker != "" {
+			t.Fatalf("unexpected verdict %q after audio timeout: %s", marker, out)
+		}
+		confirmed(t, calls, false)
+		rebooted(t, calls, true)
 	})
 	check("WM8960 next to null sink is enough", func(t *testing.T) {
 		_, calls, _ := checkHealth(t, healthCase{sinks: nullSink + wm8960Sink, sources: wm8960Capture + nullMonitor})

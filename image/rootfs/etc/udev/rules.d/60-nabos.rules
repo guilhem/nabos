@@ -1,5 +1,6 @@
 # Hardware access for nab-hardware; see nab-hardware.service.
 SUBSYSTEM=="gpio", KERNEL=="gpiochip*", GROUP="gpio", MODE="0660"
+SUBSYSTEM=="gpio", KERNEL=="gpiochip0", TAG+="systemd", ENV{SYSTEMD_WANTS}+="nab-hardware.service"
 # Final assignments prevent other rules from overriding the hardware group.
 SUBSYSTEM=="i2c-dev", KERNEL=="i2c-1", GROUP:="nab-hardware", MODE:="0660", TAG+="systemd"
 # sysfs attributes have no device node: grant only the five rabbit LEDs.

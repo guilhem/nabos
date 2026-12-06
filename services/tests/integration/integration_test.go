@@ -24,6 +24,7 @@ import (
 	"github.com/guilhem/nabos/services/internal/busidentity"
 	"github.com/guilhem/nabos/services/internal/config"
 	"github.com/guilhem/nabos/services/internal/device"
+	"github.com/guilhem/nabos/services/internal/hardware"
 	"golang.org/x/sys/unix"
 )
 
@@ -228,9 +229,9 @@ func portOpen(port int) bool {
 	return true
 }
 
-func (h *harness) startHardware() {
+func (h *harness) startHardware(env ...string) {
 	h.spawn("hardware", append(h.hardware, "--simulate"),
-		"NABOS_DEVICE_BUS_ADDRESS="+os.Getenv("DBUS_SYSTEM_BUS_ADDRESS"), "NABOS_LOG=debug")
+		append(env, "NABOS_DEVICE_BUS_ADDRESS="+os.Getenv("DBUS_SYSTEM_BUS_ADDRESS"), "NABOS_LOG=debug")...)
 }
 
 func (h *harness) startApp() {
@@ -238,21 +239,24 @@ func (h *harness) startApp() {
 	h.directory("app", data)
 	cfg := filepath.Join(data, "application.json")
 	if _, err := os.Stat(cfg); os.IsNotExist(err) {
-		st := config.Defaults()
-		st.Clock.Chime, st.Clock.SleepSounds = false, false
-		st.Clock.Wakeup, st.Clock.Sleep = config.HM{}, config.HM{}
-		for i := range st.Clock.Days {
-			st.Clock.Days[i] = config.Day{}
+		store, err := config.Open(cfg)
+		if err != nil || !store.InitialSetup() {
+			h.fatalf("fresh settings: %v", err)
 		}
-		st.Services.TaichiFrequency, st.Services.SurpriseFrequency = 0, 0
-		// Home Assistant being unavailable must not prevent a healthy boot.
-		st.HomeAssistant.Enabled = true
-		st.HomeAssistant.Host, st.HomeAssistant.Port = "127.0.0.1", h.haPort
-		raw, err := json.Marshal(st)
+		h.own("app", cfg+".setup")
+		_, err = store.Update(func(st *config.Settings) error {
+			st.Clock.Chime, st.Clock.SleepSounds = false, false
+			st.Clock.Wakeup, st.Clock.Sleep = config.HM{}, config.HM{}
+			for i := range st.Clock.Days {
+				st.Clock.Days[i] = config.Day{}
+			}
+			st.Services.TaichiFrequency, st.Services.SurpriseFrequency = 0, 0
+			// Home Assistant being unavailable must not prevent a healthy boot.
+			st.HomeAssistant.Enabled = true
+			st.HomeAssistant.Host, st.HomeAssistant.Port = "127.0.0.1", h.haPort
+			return nil
+		})
 		if err != nil {
-			h.fatalf("%v", err)
-		}
-		if err := os.WriteFile(cfg, raw, 0o600); err != nil {
 			h.fatalf("%v", err)
 		}
 	}
@@ -361,19 +365,24 @@ func TestEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { h.bus.Close() })
-	h.startHardware()
-	h.waitFor(10*time.Second, "hardware D-Bus readiness", func() bool {
-		var ready dbus.Variant
-		err := h.bus.Object(hardwareName, hardwarePath).Call("org.freedesktop.DBus.Properties.Get", 0, hardwareName, "Ready").Store(&ready)
-		return err == nil && ready.Value() == true
-	})
-	var status dbus.Variant
-	if err := h.bus.Object(hardwareName, hardwarePath).Call("org.freedesktop.DBus.Properties.Get", 0, hardwareName, "Status").Store(&status); err != nil {
-		t.Fatal("hardware snapshot", err)
-	}
-	t.Logf("hardware Status %s: %v", status.Signature(), status.Value())
+	oldEdge := monotonic(t)
 	h.startApp()
-	h.waitFor(25*time.Second, "healthy without Home Assistant or local broker", func() bool { return h.healthz() == 200 })
+	if code, _, body := h.http(http.MethodGet, "/setup", nil, "", true); code != http.StatusOK || !strings.Contains(body, `href="/logs"`) {
+		t.Fatalf("setup and journal link before hardware startup: HTTP %d", code)
+	}
+	if code := h.healthz(); code != http.StatusServiceUnavailable {
+		t.Fatalf("health before hardware startup: HTTP %d", code)
+	}
+	h.startHardware("NABOS_SIMULATE_STALLED_EAR=0")
+	h.waitFor(15*time.Second, "left ear calibration timeout with working head button", func() bool {
+		var status dbus.Variant
+		var s hardware.Status
+		err := h.bus.Object(hardwareName, hardwarePath).Call("org.freedesktop.DBus.Properties.Get", 0, hardwareName, "Status").Store(&status)
+		return err == nil && status.Store(&s) == nil && s.LeftEar == "broken" && s.RightEar == "ok" && s.Button
+	})
+	if code := h.healthz(); code != http.StatusServiceUnavailable {
+		t.Fatalf("health with failed calibration: HTTP %d", code)
+	}
 
 	h.check("physical button timestamp remains uint64", func(t *testing.T) {
 		match := []dbus.MatchOption{dbus.WithMatchObjectPath(hardwarePath), dbus.WithMatchInterface(hardwareName), dbus.WithMatchMember("Button")}
@@ -384,13 +393,12 @@ func TestEndToEnd(t *testing.T) {
 		signals := make(chan *dbus.Signal, 8)
 		h.bus.Signal(signals)
 		defer h.bus.RemoveSignal(signals)
-		edge := monotonic(t)
-		h.button("down", edge)
+		h.button("down", oldEdge)
 		select {
 		case signal := <-signals:
 			var gesture string
 			var got uint64
-			if err := dbus.Store(signal.Body, &gesture, &got); err != nil || gesture != "down" || got != edge {
+			if err := dbus.Store(signal.Body, &gesture, &got); err != nil || gesture != "down" || got != oldEdge {
 				t.Fatal("physical timestamp changed on D-Bus", signal.Body, err)
 			}
 		case <-time.After(3 * time.Second):
@@ -411,9 +419,6 @@ func TestEndToEnd(t *testing.T) {
 		}
 	})
 	password := url.Values{"password": {"carotte-42"}, "confirm": {"carotte-42"}}
-	oldEdge := monotonic(t)
-	h.button("down", oldEdge)
-	_, _, _ = h.http(http.MethodGet, "/setup", nil, "", true)
 	for _, ev := range []struct {
 		gesture string
 		edge    uint64
@@ -429,15 +434,22 @@ func TestEndToEnd(t *testing.T) {
 	}
 	h.button("down", monotonic(t))
 	h.waitFor(3*time.Second, "fresh physical presence", func() bool {
-		_, _, body := h.http(http.MethodGet, "/setup", nil, "", true)
-		return strings.Contains(body, "carotte") || strings.Contains(body, "password")
+		code, _, body := h.http(http.MethodGet, "/setup/status", nil, "", true)
+		var status struct{ Presence string }
+		return code == http.StatusOK && json.Unmarshal([]byte(body), &status) == nil && status.Presence == "confirmed"
 	})
-	time.Sleep(100 * time.Millisecond)
 	code, header, _ := h.http(http.MethodPost, "/setup", password, "", true)
 	if code != 303 || header.Get("Location") != "/settings" {
 		t.Fatalf("setup: %d %v", code, header)
 	}
 	cookie, _, _ := strings.Cut(header.Get("Set-Cookie"), ";")
+	// Simulated power requests pass through both real maintenance agents.
+	if err := h.deviceAPI.PowerOff(context.Background()); err != nil {
+		t.Fatal("maintenance with a stopped, uncalibrated ear", err)
+	}
+	h.stop("hardware", syscall.SIGTERM)
+	h.startHardware()
+	h.waitFor(25*time.Second, "healthy after ear recovery without Home Assistant", func() bool { return h.healthz() == 200 })
 	action := func(name string, extra url.Values) (int, http.Header, string) {
 		if extra == nil {
 			extra = url.Values{}
