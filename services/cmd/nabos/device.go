@@ -13,6 +13,7 @@ import (
 
 	"github.com/godbus/dbus/v5"
 	"github.com/guilhem/nabos/services/internal/device"
+	"github.com/guilhem/nabos/services/internal/network"
 	"github.com/guilhem/nabos/services/internal/rabbit"
 )
 
@@ -56,20 +57,20 @@ func (m *maintenanceAgent) Acquire(sender dbus.Sender, operation string) (string
 			return "", dbus.MakeFailedError(errors.New("media busy"))
 		}
 	}
-	state, online := m.app.rabbit.State()
+	state, initialized := m.app.rabbit.State()
 	m.app.mu.Lock()
 	busy := m.app.interaction != nil || m.app.radioCancel != nil || m.app.mediaCancel != nil
 	m.app.mu.Unlock()
-	if !online || !m.app.rabbit.Ready() || !state.HardwareReady() || busy || state.Playing != nil || state.State != "idle" && state.State != "asleep" {
+	if !initialized || busy || state.Playing != nil || state.State != "idle" && state.State != "asleep" {
 		if acquired {
 			<-m.app.mediaGate
 		}
-		return "", dbus.MakeFailedError(errors.New("rabbit busy or hardware offline"))
+		return "", dbus.MakeFailedError(errors.New("rabbit not idle"))
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), device.Timeout)
 	defer cancel()
-	// Holding the app gate alone does not stop idle animations or queued ears.
-	// Keep both gates closed if quiescence cannot be confirmed.
+	// Product readiness can fail with stationary ears. The engine must still
+	// prove quiescence before we acknowledge our reservation.
 	m.held, m.operation, m.owner = true, operation, string(sender)
 	if err := m.app.rabbit.SetMaintenance(ctx, true); err != nil {
 		m.recovering = true
@@ -237,22 +238,40 @@ func (a *App) deviceLoop(ctx context.Context) {
 	voiceMatch := []dbus.MatchOption{dbus.WithMatchSender(device.Destination), dbus.WithMatchInterface(device.Interface("Voice")), dbus.WithMatchObjectPath(device.Path("Voice")), dbus.WithMatchMember("Event")}
 	ownerMatch := []dbus.MatchOption{dbus.WithMatchSender("org.freedesktop.DBus"), dbus.WithMatchInterface("org.freedesktop.DBus"), dbus.WithMatchMember("NameOwnerChanged"), dbus.WithMatchArg(0, device.Destination)}
 	if a.device.Conn.AddMatchSignal(voiceMatch...) != nil || a.device.Conn.AddMatchSignal(ownerMatch...) != nil {
+		a.diagnostics.record("device-core-monitor", "unavailable")
 		return
 	}
 	defer a.device.Conn.RemoveMatchSignal(voiceMatch...)
 	defer a.device.Conn.RemoveMatchSignal(ownerMatch...)
+	networkMatch := []dbus.MatchOption{dbus.WithMatchSender(device.Destination), dbus.WithMatchInterface(network.Interface), dbus.WithMatchObjectPath(network.Path), dbus.WithMatchMember("Changed")}
+	if a.device.Conn.AddMatchSignal(networkMatch...) == nil {
+		defer a.device.Conn.RemoveMatchSignal(networkMatch...)
+	} else {
+		a.diagnostics.record("network-monitor", "unavailable")
+	}
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
-	registered, observed := "", ""
+	registered, observed, networkObserved := "", "", ""
+	var networkSequence dbus.Sequence
+	ownerChecked := false
 	lastSettings := device.Settings{}
 	lastState := rabbit.State{}
 	refresh := func() {
 		callCtx, cancel := context.WithTimeout(ctx, device.Timeout)
 		defer cancel()
 		owner, err := a.device.TrustedOwner(callCtx)
+		switch {
+		case err != nil && (!ownerChecked || observed != ""):
+			a.diagnostics.record("device-core", "unavailable")
+		case err == nil && observed == "":
+			a.diagnostics.record("device-core", "available")
+		case err == nil && owner != observed:
+			a.diagnostics.record("device-core", "owner_changed")
+		}
+		ownerChecked = true
 		if err != nil {
 			a.agent.holdRecovery()
-			registered, observed = "", ""
+			registered, observed, networkObserved = "", "", ""
 			a.setIndicator("")
 			return
 		}
@@ -298,6 +317,17 @@ func (a *App) deviceLoop(ctx context.Context) {
 			}
 			lastSettings, lastState = settings, state
 		}
+		if owner != networkObserved {
+			// A stalled Network property must not consume the settings deadline.
+			networkCtx, cancel := context.WithTimeout(ctx, time.Second)
+			defer cancel()
+			client := network.Client{Client: daemon}
+			if status, sequence, err := client.ReadStatusSnapshot(networkCtx); err == nil {
+				a.diagnostics.observeNetwork(status, monotonicSeconds())
+				networkObserved = owner
+				networkSequence = sequence
+			}
+		}
 	}
 	refresh()
 	for {
@@ -316,6 +346,15 @@ func (a *App) deviceLoop(ctx context.Context) {
 				// Resolve the current owner in refresh. Buffered notifications for
 				// an already recovered owner must not cancel new product media.
 				refresh()
+			} else if signal.Name == network.Interface+".Changed" && signal.Path == network.Path && signal.Sequence > networkSequence {
+				var status network.Status
+				networkCtx, cancel := context.WithTimeout(ctx, time.Second)
+				err := a.device.Authenticate(networkCtx, signal.Sender)
+				cancel()
+				if err == nil && dbus.Store(signal.Body, &status) == nil {
+					a.diagnostics.observeNetwork(status, monotonicSeconds())
+					networkSequence = signal.Sequence
+				}
 			} else if signal.Name == device.Interface("Voice")+".Event" && a.agent.daemon(dbus.Sender(signal.Sender)) {
 				var event, raw string
 				if dbus.Store(signal.Body, &event, &raw) != nil {

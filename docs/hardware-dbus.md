@@ -11,13 +11,14 @@ only hardware; states, media and choreographies belong to the Go `nabos` process
 | `Ready` property | `b` | Required ears, LEDs and button are initialized; false during ear calibration. RFID is optional. |
 | `Status` property | `(sbssbbsnn)` | model, simulated, left ear status, right ear status, LEDs, button, reader kind, left position, right position. Ear status is `initializing` during initialization; positions are -1 when unknown. |
 | `Claim()` | no arguments or return | Acquire exclusive hardware control for the calling connection. |
+| `CheckControl()` | no arguments or return | Check whether the caller's current claim can admit commands. This check issues no motor or LED operation. |
 | `Release()` | no arguments or return | Drain admitted operations and relinquish control. |
 | `SetLeds(colors)` | `a(yyyy)` | Up to five distinct (index, red, green, blue) entries; indices 0–4. |
 | `PulseLed(index, red, green, blue)` | `yyyy` | Hardware LED pulsing; indices 0–4. |
 | `MoveEar(index, position, backward)` | `yyb` | Index 0–1; driver positions 0–255, including extra turns. |
 | `StepEar(index, steps, backward)` | `yyb` | Index 0–1; driver steps 0–255. |
 | `ReadEars(detect)` | `b` → `nn` | Read positions, optionally run physical detection; -1 means unknown. |
-| `WaitEarsIdle()` | no arguments or return | Wait for already transmitted movements. |
+| `WaitEarsIdle()` | no arguments or return | Wait for both motors to stop. A failed ear can acknowledge the barrier after its worker drives both outputs low and verifies their readback. |
 | `StartWrite(tech, uid, picture, app, data, timeout)` | `sayyyayu` → `t` | tech is `st25tb` or `iso14443a_t2t`; data ≤32 bytes, timeout 1–60 seconds. |
 | `WaitWrite(id)` | `t` → `s` | `completed`, `canceled`, `timeout`, `write-failed`, or `no-reader`. |
 | `CancelWrite(id)` | `t` | Cancel a pending write; an indivisible write already admitted completes. |
@@ -38,7 +39,9 @@ authentication.
 
 Loss of the owner drops pending work, ends pulses and clears LEDs. Already sent
 ear movements and indivisible RFID writes finish before control can be reclaimed.
-Commands are not replayed after reconnection. Long operations and cleanup have
+Go rechecks command admission every second, including when the same service
+loses and regains control. It reports ready for the hardware generation the
+engine has observed. Commands are not replayed after reconnection. Long operations and cleanup have
 bounded waits; a timeout never proves that physical work has stopped.
 
 ## LED completion and shutdown
@@ -83,9 +86,22 @@ The service uses systemd `Type=notify`, `NotifyAccess=main` and a 1-second
 watchdog. Calibration starts only after watchdog activation is confirmed.
 Systemd startup notification is separate from the D-Bus `Ready` property:
 `Status` reports ears as `initializing` and `Ready` stays false until required
-hardware initialization succeeds. The service requires the system bus socket
-and I²C bus 1; runtime files and `HOME` use `/run/nab-hardware` with a read-only
-root and `ProtectSystem=strict`.
+hardware initialization succeeds. The hardware service starts when the system
+bus socket and GPIO controller are available. The web service can already
+serve setup diagnostics during hardware startup. The LED worker retries
+initialization and clears the controller before reporting it available.
+RFID discovery runs in the background and updates `Status` when a reader
+appears. Runtime files and
+`HOME` for the hardware service use `/run/nab-hardware` with a read-only root
+and `ProtectSystem=strict`.
+
+An encoder that cannot be opened leaves its ear unavailable. A calibration
+timeout leaves the affected ear broken. In both cases the head button can
+still report presses while the motor worker holds the outputs low. A failed
+ear rejects movement commands. Maintenance requires a fresh motor stop check,
+a successful LED clear and completion of admitted NFC work. Failure to acquire
+or verify the motor outputs still invokes the service's safety recovery.
+The RAUC boot check continues to require both calibrated ears.
 
 `SIGTERM` cuts ear drive while allowing an admitted indivisible NFC write to
 finish within 5 seconds. The watchdog uses `SIGKILL` with
@@ -115,9 +131,15 @@ Hardware and application separately export the existing device-core maintenance
 agent interface. Hardware blocks mutations and waits for actual quiescence;
 the application holds its complete activity gate, including chapter silences.
 Recovery stays blocked until the current authenticated daemon confirms safety.
+After reacquiring a hardware claim or resuming from maintenance, NabOS checks
+command admission before reporting the application ready.
 
 Only the physical GPIO reader calls device-core `Network.ReportPresence`. The
 trusted presence account is `nab-hardware`; HTTP cannot create that proof.
+First-password setup uses a separate, fresh `Button("down", edge)` signal from
+the current authenticated hardware owner. NabOS observes this signal even if it
+cannot claim motor control. Other gestures and hardware commands still follow
+the normal claim lifecycle.
 
 ## Simulation
 
@@ -126,6 +148,8 @@ simulation and test event injection never use the host system bus. Test-only
 injection is exposed exclusively in simulation through
 `io.github.guilhem.NabHardware1.Simulation` at the same object path: `Button(st)`,
 `EarMoved(y)` and `Tag(bsaysbbyyay)` emit the corresponding typed events.
+Set `NABOS_SIMULATE_STALLED_EAR=0` or `1` with `--simulate` to withhold encoder
+edges from the left or right ear and exercise the calibration timeout.
 
 Simulation checks software behavior; it does not establish physical position,
 calibration accuracy, electrical motor shutdown or operation under the actual

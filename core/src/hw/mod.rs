@@ -9,8 +9,8 @@ pub mod nfc;
 pub mod rfid;
 
 use crate::Config;
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
 
 pub type Tx = UnboundedSender<HwEvent>;
@@ -145,7 +145,8 @@ pub struct WriteReq {
 }
 
 pub struct Rfid {
-    pub kind: &'static str,
+    kind: &'static str,
+    model: &'static str,
     tx: std::sync::mpsc::Sender<WriteReq>,
 }
 
@@ -177,9 +178,58 @@ impl WriteReq {
 }
 
 impl Rfid {
+    fn detect(slot: Arc<OnceLock<Self>>, events: Tx) {
+        let worker = move || {
+            let Some(reader) = wait_for_reader(&events, Duration::from_secs(5), rfid::Reader::open)
+            else {
+                return;
+            };
+            let kind = reader.kind();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let _ = slot.set(Self {
+                kind,
+                model: reader.model(),
+                tx,
+            });
+            drop(slot);
+            // A stopped reader may have an unconfirmed RF write. Only discovery retries.
+            if let Err(e) = reader.run(rx, events) {
+                error!("{kind} reader stopped: {e}");
+            }
+        };
+        if let Err(e) = std::thread::Builder::new()
+            .name("rfid".into())
+            .spawn(worker)
+        {
+            warn!("RFID/NFC worker unavailable: {e}");
+        }
+    }
+
     pub fn start(&self, req: WriteReq) -> Result<(), String> {
         self.tx.send(req).map_err(|_| "reader stopped".to_string())
     }
+}
+
+fn wait_for_reader<T>(
+    events: &Tx,
+    delay: Duration,
+    mut open: impl FnMut() -> std::io::Result<T>,
+) -> Option<T> {
+    let mut previous = None;
+    while !events.is_closed() {
+        match open() {
+            Ok(reader) => return Some(reader),
+            Err(e) => {
+                let message = e.to_string();
+                if previous.as_ref() != Some(&message) {
+                    warn!("RFID/NFC unavailable: {message}");
+                    previous = Some(message);
+                }
+                std::thread::sleep(delay);
+            }
+        }
+    }
+    None
 }
 
 pub type Status = (String, bool, String, String, bool, bool, String, i16, i16);
@@ -192,7 +242,7 @@ pub struct HwInfo {
 pub struct Hw {
     pub leds: leds::Leds,
     pub ears: ears::Ears,
-    pub rfid: Option<Rfid>,
+    pub rfid: Arc<OnceLock<Rfid>>,
     pub button: bool,
     pub info: HwInfo,
 }
@@ -205,45 +255,19 @@ impl Hw {
         ears: ears::Ears,
     ) -> Hw {
         let sim = cfg.simulate;
-        // Physical setup confirmation remains available while LED initialization
-        // waits for its hardware thread.
         let button = sim || button::spawn(&cfg.gpio_chip, cfg.button_gpio, tx.clone(), presence);
         let leds = leds::Leds::open(cfg);
-        let spawn_reader = |reader: rfid::Reader| {
-            let kind = reader.kind();
-            let (wtx, wrx) = std::sync::mpsc::channel();
-            let t = tx.clone();
-            std::thread::Builder::new()
-                .name(kind.into())
-                .spawn(move || {
-                    if let Err(e) = reader.run(wrx, t) {
-                        error!("{kind} reader stopped: {e}");
-                    }
-                })
-                .ok()?;
-            Some(Rfid { kind, tx: wtx })
-        };
-        let (rfid, model) = if sim {
-            (None, "simulated")
-        } else {
-            match rfid::Reader::open() {
-                Ok(reader) => {
-                    let model = reader.model();
-                    (spawn_reader(reader), model)
-                }
-                Err(e) => {
-                    warn!("RFID/NFC unavailable: {e}");
-                    (None, "2019_TAG")
-                }
-            }
-        };
+        let rfid = Arc::default();
+        if !sim {
+            Rfid::detect(Arc::clone(&rfid), tx);
+        }
         Hw {
             leds,
             ears,
             rfid,
             button,
             info: HwInfo {
-                model,
+                model: if sim { "simulated" } else { "2019_TAG" },
                 simulated: sim,
             },
         }
@@ -251,14 +275,15 @@ impl Hw {
 
     pub fn status(&self) -> Status {
         let (left, right) = self.ears.snapshot();
+        let reader = self.rfid.get();
         (
-            self.info.model.into(),
+            reader.map_or(self.info.model, |r| r.model).into(),
             self.info.simulated,
             self.ears.status(0).into(),
             self.ears.status(1).into(),
             self.leds.available(),
             self.button,
-            self.rfid.as_ref().map_or("none", |r| r.kind).into(),
+            reader.map_or("none", |r| r.kind).into(),
             left,
             right,
         )
@@ -271,6 +296,41 @@ impl Hw {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_reader_updates_model_and_capability_together() {
+        let (events, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let cfg = Config::from_env(true);
+        let ears = ears::Ears::open(true, "/unused", events.clone());
+        let hw = Hw::open(&cfg, events.clone(), None, ears);
+        let initial = hw.status();
+        assert_eq!(
+            (initial.0.as_str(), initial.6.as_str()),
+            ("simulated", "none")
+        );
+
+        let mut probes = 0;
+        let reader = wait_for_reader(&events, Duration::ZERO, || {
+            probes += 1;
+            if probes == 1 {
+                return Err(std::io::ErrorKind::NotFound.into());
+            }
+            Ok(Rfid {
+                kind: "st25r391x",
+                model: "2022_NFC",
+                tx: std::sync::mpsc::channel().0,
+            })
+        })
+        .unwrap();
+        assert!(hw.rfid.set(reader).is_ok());
+        let detected = hw.status();
+        assert_eq!(probes, 2);
+        assert_eq!(
+            (detected.0.as_str(), detected.6.as_str()),
+            ("2022_NFC", "st25r391x")
+        );
+        assert_eq!(detected.5, initial.5);
+    }
 
     #[test]
     fn tag_data_roundtrip() {

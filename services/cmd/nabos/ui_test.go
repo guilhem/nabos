@@ -253,6 +253,115 @@ func TestUIWifiTemplateNavigation(t *testing.T) {
 	}
 }
 
+func TestUIDiagnosticPanel(t *testing.T) {
+	a := testApp(t)
+	const report = "NabOS v1.2.3\nBouton disponible"
+	for _, tt := range []struct {
+		page        string
+		unavailable bool
+	}{
+		{page: "wifi"},
+		{page: "wifi", unavailable: true},
+		{page: "wifi-transition"},
+		{page: "setup"},
+		{page: "setup", unavailable: true},
+		{page: "settings"},
+	} {
+		t.Run(tt.page, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, "/", nil)
+			w := httptest.NewRecorder()
+			a.render(w, r, tt.page, "Diagnostic", map[string]any{
+				"Diagnostic": report, "Unavailable": tt.unavailable, "Presence": "waiting", "Snapshot": network.Snapshot{},
+			})
+			doc := uiDocument(t, w)
+			var reports, scripts, liveStates int
+			for _, n := range uiElements(doc, "") {
+				switch {
+				case uiAttribute(n, "id") == "diagnostic-report":
+					reports++
+					if n.Data != "textarea" || n.FirstChild == nil || n.FirstChild.Data != report || uiAncestor(n, "details") == nil || uiAncestor(n, "footer") == nil {
+						t.Error("want selectable report in a disclosure")
+					}
+				case n.Data == "script" && uiAttribute(n, "src") == "/diagnostics.js":
+					scripts++
+				case uiAttribute(n, "id") == "setup-presence":
+					liveStates++
+					if uiAttribute(n, "role") != "status" || uiAttribute(n, "data-endpoint") != "/setup/status" || uiAttribute(n, "data-presence") != "waiting" {
+						t.Error("want live setup presence status")
+					}
+				}
+			}
+			wantLiveStates := 0
+			if tt.page == "setup" && !tt.unavailable {
+				wantLiveStates = 1
+			}
+			if reports != 1 || scripts != 1 || liveStates != wantLiveStates {
+				t.Fatalf("got %d reports, %d diagnostic scripts and %d live setup statuses", reports, scripts, liveStates)
+			}
+		})
+	}
+}
+
+func TestUIJournalLink(t *testing.T) {
+	a := testApp(t)
+	checkFooter := func(t *testing.T, w *httptest.ResponseRecorder, prefix string) {
+		t.Helper()
+		doc := uiDocument(t, w)
+		footers := uiElements(doc, "footer")
+		if len(footers) != 1 {
+			t.Fatalf("want one diagnostic footer, got %d", len(footers))
+		}
+		menus := uiElements(footers[0], "details")
+		if len(menus) == 0 {
+			t.Fatal("footer has no disclosure")
+		}
+		menu := menus[0]
+		for _, attr := range menu.Attr {
+			if attr.Key == "open" {
+				t.Fatal("diagnostics are expanded by default")
+			}
+		}
+		summary := menu.FirstChild
+		if summary == nil || summary.Data != "summary" || summary.FirstChild == nil || summary.FirstChild.Data != "Diagnostic" {
+			t.Fatal("missing Diagnostic label")
+		}
+		for _, path := range []string{"/logs", "/logs?format=jsonl"} {
+			count := 0
+			for _, link := range uiElements(doc, "a") {
+				if uiAttribute(link, "href") == prefix+path {
+					count++
+					if uiAncestor(link, "details") != menu {
+						t.Errorf("%s is outside the diagnostic menu", path)
+					}
+				}
+			}
+			if count != 1 {
+				t.Errorf("want one link to %s%s, got %d", prefix, path, count)
+			}
+		}
+	}
+	for _, name := range []string{"wifi", "wifi-transition", "wifi-released", "setup"} {
+		t.Run(name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, "/", nil)
+			w := httptest.NewRecorder()
+			a.render(w, r, name, "Diagnostic", map[string]any{"Snapshot": network.Snapshot{}})
+			checkFooter(t, w, "")
+		})
+	}
+
+	trustIngress(t, a)
+	cookie := serviceSession(t, a)
+	h := a.routes()
+	for _, path := range []string{"/", "/settings", "/wifi", "/services", "/tags", "/sounds", "/updates"} {
+		w := ingressRequest(h, http.MethodGet, path, nil, cookie)
+		checkFooter(t, w, ingressPath)
+	}
+	login := ingressRequest(h, http.MethodGet, "/login", nil)
+	if bytes.Contains(login.Body.Bytes(), []byte("/logs")) {
+		t.Error("signed-out login offers the system journal")
+	}
+}
+
 func TestUIPublicPagesHaveNoAuthenticatedNavigation(t *testing.T) {
 	core := wifiTestBus(t)
 	core.mu.Lock()

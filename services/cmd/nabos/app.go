@@ -67,6 +67,7 @@ type App struct {
 	voiceFetching   bool
 	voiceError      string
 	setupGeneration string
+	diagnostics     setupDiagnostics
 	wifi            *wifiSession
 	mastodonKick    chan struct{}
 	oauth           *oauthLogin
@@ -158,7 +159,8 @@ func NewApp(env Env) (*App, error) {
 	}
 	a.ha = &ha.Bridge{Node: node, Model: "Nabaztag", Version: env.Version, OnCommand: a.haCommand}
 	a.rabbit = rabbit.New(rabbit.Options{SoundsDirs: env.SoundsDirs, ChorDirs: env.ChorDirs, Version: env.Version}, rabbit.Handlers{
-		OnState: a.onState,
+		OnState:      a.onState,
+		OnButtonDown: a.onButtonDown,
 		OnEvent: func(e rabbit.Event) {
 			select {
 			case a.events <- appEvent{Event: e, received: time.Now()}:
@@ -181,6 +183,7 @@ func kick(ch chan struct{}) {
 func (a *App) Run(ctx context.Context) error {
 	ctx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
+	a.diagnostics.record("nabos", "started")
 	a.ctx = ctx
 	defer a.device.Close()
 	a.agent.holdRecovery()
@@ -202,7 +205,6 @@ func (a *App) Run(ctx context.Context) error {
 	if err := a.rabbit.Start(ctx); err != nil {
 		return err
 	}
-	a.publishSettings(ctx)
 	a.startHA()
 	go a.deviceLoop(ctx)
 	srv := &http.Server{Addr: a.env.HTTPAddr, Handler: a.routes(), ReadHeaderTimeout: 10 * time.Second}
@@ -362,6 +364,7 @@ func (a *App) restoreRabbit() {
 }
 
 func (a *App) onState(s rabbit.State) {
+	a.diagnostics.observeButton(s.Hardware.Button, s.Hardware.Model != "")
 	a.mu.Lock()
 	if s.State != "playing" {
 		asleep := s.State == "asleep"
@@ -384,15 +387,18 @@ func (a *App) setOverride(sleep bool) {
 	kick(a.clockKick)
 }
 
+func (a *App) onButtonDown(edge uint64) {
+	if outcome := a.auth.MarkPresence(edge); outcome != "" {
+		a.diagnostics.record("button-press", outcome)
+	}
+}
+
 func (a *App) onEvent(e appEvent) {
 	if !a.rabbit.EventCurrent(e.Event) {
 		return
 	}
 	if e.Kind == "button" {
 		a.ha.Button(e.Button)
-		if e.Button == "down" {
-			a.auth.MarkPresence(e.EdgeMonotonicNS)
-		}
 		if e.Button == "double_click_and_hold" {
 			a.stopInteraction()
 			a.serviceError("admin", a.auth.Reset())

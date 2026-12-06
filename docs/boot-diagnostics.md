@@ -69,6 +69,40 @@ To inspect journals off the device, copy the journal directory to a Linux
 computer with a recent systemd and use the same `--directory` commands there. The text initrd logs do not need systemd.
 Logs are private diagnostic data; inspect them before sharing them.
 
+## Diagnose setup from the web interface
+
+Expand **Diagnostic** at the bottom of the Wi-Fi or first-password page,
+or at the bottom of any page after signing in. Choose **Consulter le journal
+système** to open a plain-text snapshot of all
+messages still held by journald, newest first, across services and boots.
+Reload to see new messages.
+It works as soon as the web interface is reachable, including when DeviceCore
+is unavailable. Future services that write to journald appear automatically.
+Choose **Télécharger le journal complet (JSONL)** to keep every journal field,
+including U-Boot's slot, stage and error code. Each line in the file represents
+one entry.
+
+On a fresh installation, anyone who can reach the setup interface can also
+read the journal, including on the home network. Once set, the administrator
+password protects the journal even if the rabbit reopens its hotspot.
+If you reset a password, NabOS recovers damaged settings, or an older
+installation's setup state is unknown, set a password and sign in to read the
+retained journal.
+If the first password is both created and reset entirely on an older slot
+while this installation is still marked fresh, its setup journal stays accessible.
+Messages can contain network names, addresses and other private data. Review
+them before posting an excerpt to a public issue.
+
+For a short report you can paste directly into an issue, use **Copier le diagnostic**
+in the same menu on the Wi-Fi, first-password or Settings page. It includes the current state
+and the last 48 shareable setup events from this NabOS service instance. Times
+are relative to Linux startup. If hotspot discovery is slow, also note when
+your phone first listed the hotspot. NabOS records when it observed the hotspot.
+
+```sh
+sudo journalctl -b -u nabos.service --grep='setup diagnostic' -o short-monotonic
+```
+
 ## Collection and recovery boundaries
 
 U-Boot keeps a bounded history in the 1 MiB reserved region before the FAT

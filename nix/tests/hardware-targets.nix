@@ -51,6 +51,12 @@ let
       settings = kernel.configfile.moduleStructuredConfig.settings;
       requiredSettings = kernelSettings // lib.genAttrs expected.disabledDrivers (_: "n");
       release = lib.splitString "\n" config.environment.etc."nabos/release.env".text;
+      app = config.systemd.services.nabos;
+      hardware = config.systemd.services.nab-hardware;
+      optionalHardware = [ "tagtagtag-mixerd.service" "device-core.service" "dev-i2c\\x2d1.device" ]
+        ++ map (index: "sys-class-leds-multi:indicator\\x2d${toString index}.device") (lib.range 0 4);
+      independentOf = units: service:
+        lib.all (unit: !lib.elem unit (service.after ++ service.requires ++ service.bindsTo)) units;
       check = message: condition: lib.assertMsg condition "${target}: ${message}";
     in
     assert check "host platform or ABI changed"
@@ -90,6 +96,10 @@ let
             && lib.hasInfix "libgcc\\.a|libc\\.a" packages.uboot.postBuild)));
     assert check "Go ARM level changed" (packages.nabos.GOARM == expected.goarm);
     assert check "RAUC compatibility changed" (config.services.rauc.settings.system.compatible == expected.compatible);
+    assert check "setup or GPIO startup waits for optional services"
+      (independentOf (optionalHardware ++ [ "nab-hardware.service" "network-online.target" ]) app
+        && independentOf optionalHardware hardware
+        && lib.elem "dev-gpiochip0.device" hardware.after);
     assert check "LVA package, service, firewall and release signaling disagree"
       ((packages.lva != null) == expected.voice
         && (config.systemd.services ? linux-voice-assistant) == expected.voice

@@ -94,19 +94,23 @@ func (c *Client) call(ctx context.Context, method string, args ...any) (*dbus.Ca
 }
 
 func (c *Client) ReadStatus(ctx context.Context) (Status, error) {
+	s, _, err := c.ReadStatusSnapshot(ctx)
+	return s, err
+}
+
+// ReadStatusSnapshot includes the connection sequence so monitors can discard
+// signals already superseded by this snapshot.
+func (c *Client) ReadStatusSnapshot(ctx context.Context) (Status, dbus.Sequence, error) {
 	reply, err := c.call(ctx, "org.freedesktop.DBus.Properties.Get", Interface, "Status")
 	if err != nil {
-		return Status{}, err
+		return Status{}, dbus.NoSequence, err
 	}
 	var v dbus.Variant
 	var s Status
-	if reply.Store(&v) != nil {
-		return s, ErrUnavailable
+	if reply.Store(&v) != nil || v.Store(&s) != nil {
+		return Status{}, dbus.NoSequence, ErrUnavailable
 	}
-	if v.Store(&s) != nil {
-		return Status{}, ErrUnavailable
-	}
-	return s, nil
+	return s, reply.ResponseSequence, nil
 }
 
 func (c *Client) Read(ctx context.Context) (Snapshot, error) {

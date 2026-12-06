@@ -22,6 +22,7 @@ type busFixture struct {
 	conn                                *dbus.Conn
 	status                              hardware.Status
 	owner                               string
+	controlBlocked                      bool
 	frames                              [][]hardware.Color
 	frameTimes                          []time.Time
 	ledDelay                            time.Duration
@@ -109,6 +110,17 @@ func (f *busFixture) Claim(sender dbus.Sender) *dbus.Error {
 		return dbus.MakeFailedError(errors.New("claimed"))
 	}
 	f.owner = string(sender)
+	return nil
+}
+func (f *busFixture) CheckControl(sender dbus.Sender) *dbus.Error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.owner != string(sender) {
+		return dbus.MakeFailedError(errors.New("not owner"))
+	}
+	if f.controlBlocked {
+		return dbus.MakeFailedError(errors.New("hardware-quiescing-or-maintenance"))
+	}
 	return nil
 }
 func (f *busFixture) Release(sender dbus.Sender) *dbus.Error {

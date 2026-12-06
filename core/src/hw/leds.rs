@@ -20,6 +20,7 @@ pub type Rgb = [u8; 3];
 
 const PULSING_RATE: Duration = Duration::from_millis(100);
 const PULSING_STEPS: f32 = 10.0;
+const RETRY: Duration = Duration::from_secs(2);
 
 enum Cmd {
     Set(
@@ -39,44 +40,40 @@ pub struct Leds {
 impl Leds {
     pub fn open(cfg: &Config) -> Leds {
         let (tx, rx) = mpsc::channel();
-        let (ready_tx, ready_rx) = mpsc::channel();
-        let ok = Arc::new(AtomicBool::new(false));
+        let ok = Arc::new(AtomicBool::new(cfg.simulate));
         let available = ok.clone();
         let sim = cfg.simulate;
         let root = cfg.led_sysfs.clone();
         let brightness = cfg.led_brightness;
-        std::thread::spawn(move || {
-            let mut backend = if sim {
-                None
-            } else {
-                match Sysfs::open(&root, brightness) {
-                    Ok(s) => Some(s),
-                    Err(e) => {
-                        error!("LEDs unavailable: {e}");
-                        None
-                    }
-                }
-            };
-            available.store(sim || backend.is_some(), Ordering::Relaxed);
-            let _ = ready_tx.send(());
-            run(rx, |frame, clear| {
+        let worker = move || {
+            let mut backend = None;
+            run(rx, sim, |frame, action| {
                 let result = if sim {
                     Ok(())
-                } else if clear {
-                    stop_all(&root)
-                } else if let Some(s) = backend.as_mut() {
-                    s.show(frame)
                 } else {
-                    Err("leds-unavailable".into())
+                    match action {
+                        Action::Probe => Sysfs::open(&root, brightness).map(|s| backend = Some(s)),
+                        Action::Clear => stop_all(&root),
+                        Action::Show => backend
+                            .as_mut()
+                            .ok_or("leds-unavailable".into())
+                            .and_then(|s| s.show(frame)),
+                    }
                 };
-                available.store(
-                    result.is_ok() && (sim || backend.is_some()),
-                    Ordering::Relaxed,
-                );
+                if result.is_err() {
+                    backend = None;
+                }
+                available.store(sim || backend.is_some(), Ordering::Relaxed);
                 result
             });
-        });
-        let _ = ready_rx.recv();
+        };
+        if let Err(e) = std::thread::Builder::new()
+            .name("leds".into())
+            .spawn(worker)
+        {
+            ok.store(false, Ordering::Relaxed);
+            warn!("LED worker unavailable: {e}");
+        }
         Leds { tx, ok }
     }
 
@@ -113,13 +110,40 @@ struct Pulse {
     up: bool,
 }
 
-fn run(rx: mpsc::Receiver<Cmd>, mut show: impl FnMut(&[u32; COUNT], bool) -> Result<(), String>) {
+enum Action {
+    Probe,
+    Clear,
+    Show,
+}
+
+fn run(
+    rx: mpsc::Receiver<Cmd>,
+    ready: bool,
+    mut show: impl FnMut(&[u32; COUNT], Action) -> Result<(), String>,
+) {
     let mut frame = [0u32; COUNT];
     let mut pulses: [Option<Pulse>; COUNT] = Default::default();
     let mut next_pulse: Option<Instant> = None;
+    let mut next_probe = (!ready).then(Instant::now);
+    let mut probe_error = None;
     let pack = |c: [f32; 3]| ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | c[2] as u32;
     loop {
-        let cmd = match next_pulse {
+        if next_probe.is_some_and(|t| t <= Instant::now()) {
+            match show(&[0; COUNT], Action::Probe) {
+                Ok(()) => {
+                    next_probe = None;
+                    probe_error = None;
+                }
+                Err(e) => {
+                    if probe_error.as_ref() != Some(&e) {
+                        warn!("LEDs unavailable: {e}");
+                        probe_error = Some(e);
+                    }
+                    next_probe = Some(Instant::now() + RETRY);
+                }
+            }
+        }
+        let cmd = match next_pulse.into_iter().chain(next_probe).min() {
             Some(t) => match rx.recv_timeout(t.saturating_duration_since(Instant::now())) {
                 Ok(c) => Some(c),
                 Err(mpsc::RecvTimeoutError::Timeout) => None,
@@ -165,7 +189,10 @@ fn run(rx: mpsc::Receiver<Cmd>, mut show: impl FnMut(&[u32; COUNT], bool) -> Res
                     next_pulse = None;
                     // Keep the barrier at its position in the queue: a later
                     // Set must not restore brightness before clear completes.
-                    let result = show(&frame, true);
+                    let result = show(&frame, Action::Clear);
+                    if result.is_err() {
+                        next_probe.get_or_insert_with(|| Instant::now() + RETRY);
+                    }
                     for (reply, admitted) in replies.drain(..) {
                         let _ = reply.send(if admitted {
                             result.clone()
@@ -206,7 +233,18 @@ fn run(rx: mpsc::Receiver<Cmd>, mut show: impl FnMut(&[u32; COUNT], bool) -> Res
             changed = true;
             next_pulse = next_pulse.map(|t| t + PULSING_RATE);
         }
-        let rendered = if changed { show(&frame, false) } else { Ok(()) };
+        let rendered = if changed {
+            show(&frame, Action::Show)
+        } else {
+            Ok(())
+        };
+        if rendered.is_err() {
+            // A failed command must never reappear when the controller returns.
+            frame = [0; COUNT];
+            pulses = Default::default();
+            next_pulse = None;
+            next_probe.get_or_insert_with(|| Instant::now() + RETRY);
+        }
         for (reply, admitted) in replies {
             let _ = reply.send(if admitted {
                 rendered.clone()
@@ -377,11 +415,21 @@ mod tests {
         }
     }
 
+    async fn wait_available(leds: &Leds) {
+        tokio::time::timeout(RETRY * 2, async {
+            while !leds.available() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn sysfs_maps_each_led_and_restores_brightness_after_clear() {
         let f = Fixture::new();
         let leds = Leds::open(&f.config(false));
-        assert!(leds.available());
+        wait_available(&leds).await;
         for index in 0..COUNT {
             assert_eq!(f.read(index, "brightness"), "0\n");
         }
@@ -477,7 +525,7 @@ mod tests {
         fs::write(f.path(1, "brightness"), "200\n").unwrap();
         fs::write(f.path(0, "sync"), "0\n").unwrap();
         leds.clear().await.unwrap();
-        assert!(leds.available());
+        wait_available(&leds).await;
         assert_eq!(f.read(0, "sync"), "1\n");
         // A brightness error must still execute an otherwise valid sync.
         fs::remove_file(f.path(3, "brightness")).unwrap();
@@ -490,8 +538,8 @@ mod tests {
         assert_eq!(f.read(0, "sync"), "1\n");
     }
 
-    #[test]
-    fn sysfs_rejects_absent_and_malformed_native_attributes() {
+    #[tokio::test]
+    async fn sysfs_rejects_absent_and_malformed_native_attributes() {
         for (attr, value) in [
             ("multi_index", "red green"),
             ("multi_index", "red red blue"),
@@ -506,7 +554,12 @@ mod tests {
                 .err()
                 .unwrap()
                 .contains(attr));
-            assert!(!Leds::open(&f.config(false)).available());
+            let leds = Leds::open(&f.config(false));
+            assert!(leds
+                .set(vec![(0, [1; 3])], Cancel::default())
+                .await
+                .is_err());
+            assert!(!leds.available());
         }
         for (index, attr) in [
             (2, "max_brightness"),
@@ -526,18 +579,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sysfs_initial_sync_and_later_io_errors_keep_availability_false() {
+    async fn sysfs_recovers_after_late_sync_and_io_failure_without_replaying_colors() {
         let f = Fixture::new();
         fs::remove_file(f.path(0, "sync")).unwrap();
-        let unavailable = Leds::open(&f.config(false));
-        assert!(!unavailable.available());
-        assert!(unavailable
+        let leds = Leds::open(&f.config(false));
+        assert!(leds
             .set(vec![(0, [255; 3])], Cancel::default())
             .await
             .is_err());
+        assert!(!leds.available());
         fs::write(f.path(0, "sync"), "0\n").unwrap();
-        let leds = Leds::open(&f.config(false));
-        assert!(leds.available());
+        wait_available(&leds).await;
+        assert_eq!(f.read(0, "brightness"), "0\n");
+        assert_eq!(f.read(0, "sync"), "1\n");
         fs::remove_file(f.path(2, "multi_intensity")).unwrap();
         assert!(leds
             .set(vec![(0, [255; 3])], Cancel::default())
@@ -545,6 +599,13 @@ mod tests {
             .is_err());
         assert!(!leds.available());
         assert!(!f.path(2, "multi_intensity").exists());
+        fs::write(f.path(2, "multi_intensity"), "0 0 0\n").unwrap();
+        wait_available(&leds).await;
+        assert_eq!(f.read(0, "brightness"), "0\n");
+        leds.set(vec![(0, [1, 2, 3])], Cancel::default())
+            .await
+            .unwrap();
+        assert_eq!(f.read(0, "multi_intensity"), "2 3 1\n");
     }
 
     #[tokio::test]
@@ -561,7 +622,7 @@ mod tests {
                     "/nonexistent-nabos-test-gpio",
                     events,
                 ),
-                rfid: None,
+                rfid: Default::default(),
                 button: false,
                 info: crate::hw::HwInfo {
                     model: "fixture",
@@ -650,7 +711,7 @@ mod tests {
         let frames = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let f = frames.clone();
         let worker = std::thread::spawn(move || {
-            run(rx, |fr, _| {
+            run(rx, true, |fr, _| {
                 f.lock().unwrap().push(*fr);
                 Ok(())
             })
@@ -682,7 +743,7 @@ mod tests {
     #[tokio::test]
     async fn failed_clear_propagates_the_render_error() {
         let (tx, rx) = mpsc::channel();
-        let worker = std::thread::spawn(move || run(rx, |_, _| Err("render-failed".into())));
+        let worker = std::thread::spawn(move || run(rx, true, |_, _| Err("render-failed".into())));
         let leds = Leds {
             tx,
             ok: Arc::new(AtomicBool::new(true)),
