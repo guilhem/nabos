@@ -99,6 +99,12 @@ in
   } // lib.optionalAttrs previous.stdenv.hostPlatform.isAarch32 {
     # Omit unused RDMA capture that fails ARMv6 cross builds.
     libpcap = previous.libpcap.override { withRdma = false; };
+    # Backport libmad's ARM CMake fix (upstream 9dd96b4).
+    libmad = previous.libmad.overrideAttrs (old: lib.optionalAttrs (old.version == "0.16.5") {
+      postPatch = (old.postPatch or "") + ''
+        substituteInPlace CMakeLists.txt --replace-fail 'if(ASO and FALSE)' 'if(ASO AND FALSE)'
+      '';
+    });
   }) ];
   system.stateVersion = "26.05";
   system.nixos.label = "nabos-${nabosVersion}";
