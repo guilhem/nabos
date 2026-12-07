@@ -1,0 +1,39 @@
+name: Sound package
+on:
+  push:
+    branches: [main]
+    paths: ['assets/sounds/**', 'soundpack/**', 'NOTICE', '.github/workflows/soundpack.yml']
+  pull_request:
+    paths: ['assets/sounds/**', 'soundpack/**', 'NOTICE', '.github/workflows/soundpack.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Reproduce the pinned OCI package
+        run: |
+          python3 soundpack/package.py build --output dist/soundpack
+          cmp soundpack/lock.json dist/soundpack/lock.json
+          python3 soundpack/package.py layout --package dist/soundpack --output dist/oci --tag catalog
+      - name: Publish new catalogs by immutable content tag
+        if: github.repository == 'guilhem/nabos' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if bash soundpack/check-public.sh; then exit 0; fi
+          SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" apt-get update -qq && SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" apt-get install -y --no-install-recommends skopeo
+          authfile="$RUNNER_TEMP/soundpack-auth.json"
+          trap 'rm -f "$authfile"' EXIT
+          echo "$GHCR_TOKEN" | skopeo login --authfile "$authfile" --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+          repo=$(jq -er .repository soundpack/lock.json)
+          digest=$(jq -er .manifestDigest soundpack/lock.json)
+          skopeo copy --preserve-digests --dest-authfile "$authfile" oci:dist/oci:catalog "docker://$repo:pack-${digest#sha256:}"
+          bash soundpack/check-public.sh

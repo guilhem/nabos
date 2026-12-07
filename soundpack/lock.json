@@ -1,0 +1,6 @@
+{
+  "repository": "ghcr.io/guilhem/nabos-sounds",
+  "manifestDigest": "sha256:1ba9637c1e00d73ea2621df3c5dfa51975018062bf9b2fa036bdce3bd2251e3d",
+  "layerDigest": "sha256:b3f7662e58c2062c801e322f603803207ca6d88c065f74400c155b34295e66e9",
+  "layerSize": 225415821
+}

@@ -190,8 +190,15 @@ def generated_unit_contracts(system_units, user_units):
     require(journalctl, 'Journal reader missing from the application PATH')
     shipped_file(journalctl)
     device = unit_environment(system_units, 'device-core')
-    require((speech_dir in app['NABOS_SOUNDS_DIRS'].split(':')) == speech, 'Piper application audio root')
-    require((speech_dir in device['DEVICE_CORE_AUDIO_ROOTS'].split(':')) == speech, 'Piper device-core audio root')
+    media_roots = ['/data/nabos/media/managed-sounds', '/data/nabos/media/sounds']
+    expected_roots = media_roots + ([speech_dir] if speech else [])
+    require(app['NABOS_SOUNDS_DIRS'].split(':') == expected_roots, 'Application audio roots')
+    require(device['DEVICE_CORE_AUDIO_ROOTS'].split(':') == expected_roots, 'Device-core audio roots')
+    lock_path = Path(system_units).parents[1] / 'nabos/soundpack.json'
+    lock = json.loads(lock_path.read_text())
+    require(lock['repository'] == 'ghcr.io/guilhem/nabos-sounds' and lock['layerSize'] > 0,
+            'Pinned sound pack metadata')
+    require(not any(Path('/nix/store').glob('*/share/nabos/sounds')), 'Sound catalog leaked into rootfs')
     if speech:
         require(app.get('NABOS_SPEECH_DIR') == speech_dir, 'Piper write directory')
         require(Path(shipped_file(app['NABOS_PIPER'])).name == 'nabos-piper', 'Piper executable')

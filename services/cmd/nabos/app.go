@@ -23,6 +23,7 @@ import (
 	"github.com/guilhem/nabos/services/internal/ha"
 	"github.com/guilhem/nabos/services/internal/network"
 	"github.com/guilhem/nabos/services/internal/rabbit"
+	"github.com/guilhem/nabos/services/internal/soundpack"
 	"github.com/guilhem/nabos/services/internal/triggers"
 	"github.com/guilhem/nabos/services/internal/voice"
 	"github.com/guilhem/nabos/services/internal/weather"
@@ -71,6 +72,8 @@ type App struct {
 	wifi            *wifiSession
 	mastodonKick    chan struct{}
 	oauth           *oauthLogin
+	soundpack       *soundpack.Manager
+	catalogError    string
 
 	voicePreviewDone    chan struct{}
 	voicePreviewMessage string
@@ -110,6 +113,7 @@ func NewApp(env Env) (*App, error) {
 	if store.Recovered != "" {
 		slog.Error("settings file was corrupt, defaults restored", "saved_as", store.Recovered)
 	}
+	pack, packReason := openSoundpack(env.DataDir)
 	// A manual sleep/wakeup lasts only until restart; boot follows the schedule.
 	if store.Get().Clock.Override != nil {
 		if _, err := store.Update(func(s *config.Settings) error { s.Clock.Override = nil; return nil }); err != nil {
@@ -124,7 +128,8 @@ func NewApp(env Env) (*App, error) {
 	// hashed for this application instead of exposing the system machine-id.
 	node := fmt.Sprintf("nabos_%x", sha256.Sum256([]byte("nabos-ha:"+strings.TrimSpace(string(identity)))))
 	a := &App{
-		chatGPT:       chatgpt.New(env.DataDir),
+		chatGPT:   chatgpt.New(env.DataDir),
+		soundpack: pack, catalogError: packReason,
 		frenchVoice:   frenchVoice,
 		env:           env,
 		store:         store,
@@ -185,6 +190,9 @@ func (a *App) Run(ctx context.Context) error {
 	defer cancelRun()
 	a.diagnostics.record("nabos", "started")
 	a.ctx = ctx
+	if a.soundpack != nil {
+		go a.soundpack.Run(ctx)
+	}
 	defer a.device.Close()
 	a.agent.holdRecovery()
 	go a.eventLoop(ctx)
@@ -826,4 +834,28 @@ func (a *App) voiceCommandForClick() bool {
 		command = "stop_media_player"
 	}
 	return command != "" && a.device.VoiceCommand(a.ctx, command) == nil
+}
+
+// A missing lock or volatile rescue disk must not prevent Wi-Fi and account setup.
+func openSoundpack(dataDir string) (*soundpack.Manager, string) {
+	_, err := os.Stat(filepath.Join(filepath.Dir(dataDir), ".volatile"))
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, "Stockage persistant indisponible : téléchargement désactivé."
+	}
+	lock := os.Getenv("NABOS_SOUNDPACK_LOCK")
+	if lock == "" {
+		lock = "/etc/nabos/soundpack.json"
+	}
+	pack, err := soundpack.New(lock, filepath.Join(dataDir, "soundpack"), filepath.Join(dataDir, "media", "managed-sounds"))
+	if err != nil {
+		slog.Warn("sound catalog unavailable", "err", err)
+		return nil, "Le catalogue sonore n’est pas configuré dans cette image."
+	}
+	return pack, ""
+}
+func (a *App) catalogStatus() soundpack.Status {
+	if a.soundpack == nil {
+		return soundpack.Status{State: "unavailable", Error: a.catalogError}
+	}
+	return a.soundpack.Status()
 }

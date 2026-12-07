@@ -26,10 +26,11 @@ import (
 	"github.com/guilhem/nabos/services/internal/network"
 	"github.com/guilhem/nabos/services/internal/pynab"
 	"github.com/guilhem/nabos/services/internal/rabbit"
+	"github.com/guilhem/nabos/services/internal/soundpack"
 	"github.com/guilhem/nabos/services/internal/web"
 )
 
-//go:embed ui.html wifi.js diagnostics.js
+//go:embed ui.html wifi.js diagnostics.js soundpack.js
 var uiFS embed.FS
 
 func uiScript(name string) http.HandlerFunc {
@@ -68,6 +69,7 @@ var tmpl = template.Must(template.New("").Funcs(template.FuncMap{
 var locales = []string{"fr_FR", "en_US", "en_GB", "de_DE", "es_ES", "it_IT", "ja_JP", "pt_BR"}
 
 type page struct {
+	Catalog             soundpack.Status
 	Title, Flash, Error string
 	Page                string
 	Prefix              string
@@ -91,7 +93,7 @@ func (a *App) render(w http.ResponseWriter, r *http.Request, name, title string,
 
 func (a *App) renderStatus(w http.ResponseWriter, r *http.Request, status int, name, title string, data map[string]any) {
 	active, _, _ := strings.Cut(name, "-")
-	p := page{Title: title, Page: active, Prefix: web.Prefix(r), App: a, Auth: a.auth.Valid(r), S: a.store.Get(), Data: data, Flash: r.URL.Query().Get("ok"), Error: r.URL.Query().Get("err")}
+	p := page{Catalog: a.catalogStatus(), Title: title, Page: active, Prefix: web.Prefix(r), App: a, Auth: a.auth.Valid(r), S: a.store.Get(), Data: data, Flash: r.URL.Query().Get("ok"), Error: r.URL.Query().Get("err")}
 	p.JournalAvailable = p.Auth || ((active == "wifi" || active == "setup") && a.store.InitialSetup())
 	p.Preferences, _ = a.prefs.Current()
 	p.SSHRevision, _ = data["SSHRevision"].(string)
@@ -245,6 +247,24 @@ func (a *App) routes() http.Handler {
 		a.render(w, r, "sounds", "Sons", map[string]any{"Sounds": a.userSounds()})
 	})
 	m.HandleFunc("POST /sounds/upload", a.uploadSound)
+	m.HandleFunc("GET /soundpack.js", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		b, _ := uiFS.ReadFile("soundpack.js")
+		_, _ = w.Write(b)
+	})
+	m.HandleFunc("GET /soundpack/status", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		_ = json.NewEncoder(w).Encode(a.catalogStatus())
+	})
+	m.HandleFunc("POST /soundpack/install", func(w http.ResponseWriter, r *http.Request) {
+		// This route is protected by the same session and same-origin middleware as uploads.
+		if a.soundpack == nil {
+			http.Error(w, a.catalogError, http.StatusServiceUnavailable)
+			return
+		}
+		a.soundpack.Start()
+		http.Redirect(w, r, web.Path(r, "/sounds"), http.StatusSeeOther)
+	})
 	m.HandleFunc("POST /sounds/delete", func(w http.ResponseWriter, r *http.Request) {
 		name, err := soundName(r.FormValue("name"))
 		if err == nil {

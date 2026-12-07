@@ -61,6 +61,18 @@ Linux Voice Assistant est préinstallé uniquement sur ARM64 et **désactivé pa
 
 La calibration des oreilles commence après confirmation de l’activation du watchdog systemd. L’API matérielle reste non prête pendant cette étape. Le service dispose d’un helper d’arrêt des moteurs après sa sortie ; la fermeture des descripteurs GPIO seule ne garantit pas leur arrêt électrique. Les simulations vérifient les contrats logiciels ; la [qualification physique sous systemd avec racine en lecture seule](docs/build.md#qualification-des-oreilles-userspace) reste à effectuer.
 
+## Sound catalog on first boot
+
+Connect the rabbit to the Internet, then use the sound catalog download button in the
+web interface. If you skip this step, NabOS attempts the download automatically after
+one hour. Catalog sounds are unavailable until installation completes. Your own uploads
+remain separate in `/data/nabos/media/sounds/user`.
+
+The catalog is installed on `/data`, not on the read-only system partition. An OS update
+that pins the same catalog uses the installed copy without downloading it again. A factory
+reset that clears `/data` also clears the catalog. For registry details and release
+instructions, see the [sound package guide](soundpack/README.md).
+
 ## Services
 
 L’onglet **Services** configure le tai-chi, les surprises (langues, anniversaires et messages saisonniers), la boule magique, la qualité de l’air, IFTTT, les webhooks, la radio, les livres et le jumelage Mastodon. L’horloge et la météo restent dans **Réglages**. Les formats de tags et les médias proviennent de pynab `f24d3e1` ; leurs attributions sont dans [NOTICE](NOTICE).

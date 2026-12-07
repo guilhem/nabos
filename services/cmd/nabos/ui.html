@@ -70,6 +70,7 @@ pre{overflow:auto;font-size:.85em}code,td{overflow-wrap:anywhere}article+article
 </body></html>{{end}}
 
 {{define "setup"}}{{template "top" .}}
+{{if ne .Catalog.State "installed"}}<aside class="card"><strong>Première utilisation : bibliothèque sonore</strong><p>Connectez le lapin à Internet. Après la création du compte, vous pourrez télécharger les sons depuis l’accueil. Sinon, le téléchargement sera tenté automatiquement après une heure sur stockage persistant.</p></aside>{{end}}
 <section><h2>Premier démarrage</h2>
 {{if .Data.Unavailable}}
 <p role="alert">La création du mot de passe est temporairement indisponible.</p>
@@ -93,6 +94,7 @@ pre{overflow:auto;font-size:.85em}code,td{overflow-wrap:anywhere}article+article
 {{template "bottom" .}}{{end}}
 
 {{define "home"}}{{template "top" .}}
+{{if ne .Catalog.State "installed"}}{{template "sound-catalog" .}}{{end}}
 {{if .Data.Recovered}}<p class="err">Le fichier de réglages était illisible : réglages par défaut restaurés (copie : {{.Data.Recovered}}).</p>{{end}}
 {{if .Data.Update}}<p class="ok">Nouvelle version {{.Data.Update}} disponible. <a href="{{$.URL "/updates"}}">Voir les mises à jour</a></p>{{end}}
 <section><h2>État</h2><table>
@@ -386,6 +388,7 @@ pre{overflow:auto;font-size:.85em}code,td{overflow-wrap:anywhere}article+article
 {{template "bottom" .}}{{end}}
 
 {{define "sounds"}}{{template "top" .}}
+{{template "sound-catalog" .}}
 <section><h2>Mes sons</h2>{{range .Data.Sounds}}
 <div class="actions">{{.}}
 <form method="post" action="{{$.URL "/action"}}"><input type="hidden" name="name" value="play"><input type="hidden" name="back" value="/sounds"><input type="hidden" name="resource" value="user/{{.}}"><div class="form-actions"><button aria-label="Lire {{.}}">▶</button></div></form>
@@ -447,3 +450,12 @@ pre{overflow:auto;font-size:.85em}code,td{overflow-wrap:anywhere}article+article
 {{define "wifi-released"}}{{template "top" .}}
 <section><p>Le formulaire ne réserve plus le hotspot. Le lapin peut réessayer ses réseaux connus.</p><p><a href="{{$.URL "/wifi"}}">Configurer à nouveau le Wi-Fi</a></p></section>
 {{template "bottom" .}}{{end}}
+
+{{define "sound-catalog"}}<section class="card" id="soundpack" data-state="{{.Catalog.State}}" data-endpoint="{{.URL "/soundpack/status"}}">
+<h2>Bibliothèque sonore du lapin</h2>
+{{if eq .Catalog.State "installed"}}<p>Le catalogue est installé. Une mise à jour qui conserve le même catalogue ne le retélécharge pas.</p>
+{{else if eq .Catalog.State "unavailable"}}<p role="status">{{.Catalog.Error}}</p>
+{{else if eq .Catalog.State "downloading"}}<p role="status">Téléchargement et vérification en cours…</p><script defer src="{{.URL "/soundpack.js"}}"></script>
+{{else}}<p>Téléchargez les sons et les livres du lapin sur la carte SD. Vos propres sons sont conservés. Sans intervention, le téléchargement est tenté après une heure. Une connexion Internet est nécessaire.</p>
+{{if eq .Catalog.State "error"}}<p role="alert">Échec du téléchargement : {{.Catalog.Error}}</p>{{end}}
+<form method="post" action="{{.URL "/soundpack/install"}}"><button>{{if eq .Catalog.State "error"}}Réessayer le téléchargement{{else}}Télécharger les sons{{end}}</button></form>{{end}}</section>{{end}}

@@ -53,6 +53,13 @@ payload=$(nix --extra-experimental-features 'nix-command flakes' build --impure 
   --option extra-trusted-public-keys 'nabos.cachix.org-1:jLoce+DvPr6ejhFfvmEKXznQLVKxZ6zCP5N7dirR/JQ=' \
   --expr "$payload_expr")
 seconds=$SECONDS
+# Report the references of the deployed system, not the roots selected for the cache.
+system=$(jq -er .system "$payload/build.json")
+nix --extra-experimental-features nix-command path-info --json --recursive "$system" | jq -eS --arg system "$system" '
+  . as $nodes | if (has($system) and all(.[]; (.narSize | type) == "number") and
+    all(.[] | .references[]; . as $ref | $nodes | has($ref))) then
+    {root:$system,paths:map_values({narSize,references:(.references | sort)})}
+  else error("incomplete runtime closure for " + $system) end' > "$out/runtime-graph-$target.json"
 SECONDS=0
 mkdir -p "$work/images" "$work/data" "$work/bundle" "$work/empty"
 if $development; then
