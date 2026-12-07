@@ -238,7 +238,7 @@ in
         NABOS_DATA_DIR = "/data/nabos";
         NABOS_HTTP_ADDR = ":80";
         NABOS_SOUNDS_DIRS = packages.soundRoots;
-        NABOS_CHOREOGRAPHIES_DIRS = "${packages.assets}/share/nabos/choreographies:/data/nabos/media/choreographies";
+        NABOS_CHOREOGRAPHIES_DIRS = "${packages.choreographies}/share/nabos/choreographies:/data/nabos/media/choreographies";
       } // lib.optionalAttrs hasPiper {
         NABOS_PIPER = "${packages.piper}/bin/nabos-piper";
         NABOS_SPEECH_DIR = packages.speechDir;
@@ -409,7 +409,7 @@ in
   };
   systemd.tmpfiles.rules = lib.splitString "\n" (builtins.readFile (rootfs + "/usr/lib/tmpfiles.d/nabos.conf"))
     ++ lib.optional hasPiper "d ${packages.speechDir} 2750 nab-app nab-media -";
-  environment.systemPackages = [ packages.nabos packages.nab-hardware packages.device-core packages.assets ] ++ tools;
+  environment.systemPackages = [ packages.nabos packages.nab-hardware packages.device-core packages.choreographies ] ++ tools;
   environment.etc = {
     "NetworkManager/system-connections/.keep" = { text = ""; mode = "0600"; };
     "NetworkManager/dnsmasq-shared.d/nabos.conf".source = rootfs + "/etc/NetworkManager/dnsmasq-shared.d/nabos.conf";
@@ -418,6 +418,7 @@ in
     "polkit-1/rules.d/50-nabos.rules".source = rootfs + "/etc/polkit-1/rules.d/50-nabos.rules";
     "fw_env.config".source = rootfs + "/etc/fw_env.config";
     "rauc/system.conf".source = (pkgs.formats.ini { }).generate "nabos-rauc.conf" raucSettings;
+    "nabos/soundpack.json".source = ../soundpack/lock.json;
     "nabos/release".text = "${nabosVersion}\n";
     "nabos/release.env".text = ''
       NABOS_VERSION=${nabosVersion}

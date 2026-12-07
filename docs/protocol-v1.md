@@ -83,7 +83,7 @@ There is no migration of the former MQTT protocol, API names or settings.
 |---|---|
 | `NABOS_HTTP_ADDR` | `:8080` locally, `:80` in the image |
 | `NABOS_DATA_DIR` | `/data/nabos` |
-| `NABOS_SOUNDS_DIRS` | `/usr/share/nabos/sounds:/data/nabos/media/sounds`. The Zero 2 W image also searches `/run/nabos-speech`. |
+| `NABOS_SOUNDS_DIRS` | `/data/nabos/media/managed-sounds:/data/nabos/media/sounds`. The Zero 2 W image also searches `/run/nabos-speech`. |
 | `NABOS_CHOREOGRAPHIES_DIRS` | `/usr/share/nabos/choreographies:/data/nabos/media/choreographies` |
 | `NABOS_PIPER` | Absolute path to the Piper executable on the Zero 2 W image |
 | `NABOS_SPEECH_DIR` | `/run/nabos-speech` on the Zero 2 W image |
