@@ -498,6 +498,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          mkdir -p "$TMPDIR"
           run=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow images.yml --branch main \
             --event push --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
           test -n "$run"

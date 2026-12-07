@@ -9,6 +9,16 @@ let
   sourceVersion = name: builtins.substring 0 12 lock.sources.${name}.commit;
   native = pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform;
 
+  # Nixpkgs aggregates the certificates for external modules into modules.cer.
+  # The upstream packages install their .ko files directly, so sign after fixup.
+  withModuleCertificates = package: package.overrideAttrs (old: {
+    postFixup = (old.postFixup or "") + ''
+      for module in "$out/lib/modules/${kernelPackages.kernel.modDirVersion}/extra/"*.ko; do
+        ${lib.getExe pkgs.buildPackages.kmodigest} "$module"
+      done
+    '';
+  });
+
   ubootRecoverySources = ''
     cp ${../image/boot/nabos-recovery.c} cmd/nabos-recovery.c
     cp ${../image/boot/nabos-recovery-fsm.h} cmd/nabos-recovery-fsm.h
@@ -117,14 +127,14 @@ rec {
     '';
   };
 
-  sound = pkgs.callPackage (wm8960 + "/nix/package.nix") {
+  sound = withModuleCertificates (pkgs.callPackage (wm8960 + "/nix/package.nix") {
     src = wm8960;
     inherit kernelPackages;
-  };
-  led = pkgs.callPackage (bcm2835-ws2812 + "/nix/package.nix") {
+  });
+  led = withModuleCertificates (pkgs.callPackage (bcm2835-ws2812 + "/nix/package.nix") {
     src = bcm2835-ws2812;
     inherit kernelPackages;
-  };
+  });
 
   uboot = pkgs.buildUBoot {
     version = lock.tools.uboot;

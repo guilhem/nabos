@@ -96,9 +96,18 @@ in
     });
     # Orc's documentation generators cannot run during cross compilation.
     orc = previous.orc.override { buildDevDoc = false; };
+    # Share PipeWire's FFmpeg build for audio without pulling in SDL and GTK.
+    alsa-plugins = previous.alsa-plugins.override { ffmpeg = previous.ffmpeg-headless; };
+    mpv-unwrapped = previous.mpv-unwrapped.override { ffmpeg = previous.ffmpeg-headless; };
   } // lib.optionalAttrs previous.stdenv.hostPlatform.isAarch32 {
     # Omit unused RDMA capture that fails ARMv6 cross builds.
     libpcap = previous.libpcap.override { withRdma = false; };
+    # Backport libmad's ARM CMake fix (upstream 9dd96b4).
+    libmad = previous.libmad.overrideAttrs (old: lib.optionalAttrs (old.version == "0.16.5") {
+      postPatch = (old.postPatch or "") + ''
+        substituteInPlace CMakeLists.txt --replace-fail 'if(ASO and FALSE)' 'if(ASO AND FALSE)'
+      '';
+    });
   }) ];
   system.stateVersion = "26.05";
   system.nixos.label = "nabos-${nabosVersion}";
@@ -147,7 +156,6 @@ in
   boot.loader.grub.enable = false;
   boot.loader.systemd-boot.enable = false;
   boot.loader.external = { enable = true; installHook = pkgs.writeShellScript "nabos-image-bootloader" "exit 0"; };
-  boot.initrd.systemd.enable = true;
   # U-Boot supplies root= for the selected slot, never root=fstab or a fixed p2.
   boot.initrd.systemd.root = null;
   boot.initrd.checkJournalingFS = false;
