@@ -37,6 +37,10 @@ if name == 'nix':
             assert '--raw' in args
             failed('eval')
             print('\n'.join(roots))
+    elif 'path-info' in args:
+        assert args[-1] == '/nix/store/system' and '--recursive' in args
+        print(json.dumps({args[-1]: {'narSize': 123, 'references': ['/nix/store/media']},
+                          '/nix/store/media': {'narSize': 42, 'references': []}}))
     elif 'build' in args:
         if '--expr' in args:
             assert args[args.index('always-allow-substitutes') + 1] == 'true'
@@ -160,7 +164,7 @@ class BuildEfficiency(unittest.TestCase):
         shutil.copy2(image / 'boot/boot.cmd', payload / 'boot.cmd')
         # The cache list must come from evaluation, not from a completed payload.
         (payload / 'build.json').write_text(json.dumps({
-            'target': TARGET, 'version': 'dev-local', 'hardware_validated': False}))
+            'target': TARGET, 'version': 'dev-local', 'system': '/nix/store/system', 'hardware_validated': False}))
         sandbox = self.repo / 'sandbox'
         sandbox.mkdir()
         (sandbox / 'SHA256SUMS').write_text('e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  empty\n')
@@ -217,7 +221,9 @@ class BuildEfficiency(unittest.TestCase):
                     f'build-{TARGET}.json', f'flake-{TARGET}.lock', f'boot-{TARGET}.cmd', f'cache-roots-{TARGET}']
         sums = self.out / f'SHA256SUMS-{TARGET}'
         self.assertEqual([line.split('  ')[1] for line in sums.read_text().splitlines()], expected)
-        self.assertEqual(set(p.name for p in self.out.iterdir()), set(expected + [sums.name]))
+        self.assertEqual(set(p.name for p in self.out.iterdir()), set(expected + [sums.name, f'runtime-graph-{TARGET}.json']))
+        graph = json.loads((self.out / f'runtime-graph-{TARGET}.json').read_text())
+        self.assertEqual(graph['paths'][graph['root']]['references'], ['/nix/store/media'])
         subprocess.run(['sha256sum', '--check', '--strict', sums.name], cwd=self.out,
                        check=True, capture_output=True)
 

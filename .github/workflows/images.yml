@@ -191,6 +191,13 @@ jobs:
           fi
           python3 image/cache-report.py "$RUNNER_TEMP/realized-cache-roots" --require-published \
             --output "dist/$TARGET/cache-report-$TARGET.json"
+      - name: Upload the full deployed system dependency graph
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nabos-runtime-graph-${{ matrix.target }}
+          path: dist/${{ matrix.target }}/runtime-graph-${{ matrix.target }}.json
+          if-no-files-found: error
+          retention-days: 45
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
@@ -456,6 +463,11 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Verify the pinned catalog is available to devices
+        run: bash soundpack/check-public.sh
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
           pattern: nabos-zero*
@@ -546,6 +558,8 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Verify the pinned catalog is available to devices
+        run: bash soundpack/check-public.sh
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
           pattern: nabos-zero*

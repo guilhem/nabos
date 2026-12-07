@@ -37,7 +37,7 @@ func loadEnv() Env {
 		DataDir:      env("NABOS_DATA_DIR", "/data/nabos"),
 		Piper:        os.Getenv("NABOS_PIPER"),
 		SpeechDir:    os.Getenv("NABOS_SPEECH_DIR"),
-		SoundsDirs:   strings.Split(env("NABOS_SOUNDS_DIRS", "/usr/share/nabos/sounds:/data/nabos/media/sounds"), ":"),
+		SoundsDirs:   strings.Split(env("NABOS_SOUNDS_DIRS", "/data/nabos/media/managed-sounds:/data/nabos/media/sounds"), ":"),
 		ChorDirs:     strings.Split(env("NABOS_CHOREOGRAPHIES_DIRS", "/usr/share/nabos/choreographies:/data/nabos/media/choreographies"), ":"),
 		Version:      v,
 		WeatherURL:   env("NABOS_WEATHER_URL", "https://api.open-meteo.com/v1/forecast"),

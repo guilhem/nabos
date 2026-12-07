@@ -53,21 +53,21 @@ let
     src = device-core;
   };
 
-  assets = pkgs.buildPackages.stdenvNoCC.mkDerivation {
-    name = "nabos-assets";
-    src = ../assets;
+  choreographies = pkgs.buildPackages.stdenvNoCC.mkDerivation {
+    name = "nabos-choreographies";
+    src = ../assets/choreographies;
     dontBuild = true;
     installPhase = ''
       mkdir -p "$out/share/nabos"
-      cp -a sounds choreographies "$out/share/nabos/"
+      cp -a . "$out/share/nabos/choreographies"
     '';
   };
   speechDir = "/run/nabos-speech";
-  soundRoots = "${assets}/share/nabos/sounds:/data/nabos/media/sounds"
+  soundRoots = "/data/nabos/media/managed-sounds:/data/nabos/media/sounds"
     + lib.optionalString board.arm64 ":${speechDir}";
 in
 rec {
-  inherit assets speechDir soundRoots;
+  inherit choreographies speechDir soundRoots;
   piper = if !board.arm64 then null else pkgs.callPackage ./piper.nix { inherit lva; };
   nabos = pkgs.buildGo127Module {
     name = "nabos";
