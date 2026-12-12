@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"math/rand/v2"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -47,7 +46,7 @@ type App struct {
 	started         time.Time
 	ctx             context.Context
 	events          chan appEvent
-	mediaGate       chan struct{}
+	mediaGate       mediaGate
 	interaction     *interaction
 	radioCancel     context.CancelFunc
 	mediaCancel     context.CancelFunc
@@ -80,17 +79,19 @@ type App struct {
 
 	clockKick, weatherKick, haKick chan struct{}
 
-	mu          sync.Mutex
-	forecast    *weather.Forecast
-	wxErr       string
-	clk         clock.State
-	lastTag     *productTag
-	network     string
-	nextWeather time.Time
-	wakeupDone  bool
-	bedtimeDone bool
-	indicator   string
-	haErr       string
+	wxMu      sync.Mutex
+	wxPlace   weather.Place
+	wxRequest uint64
+	forecast  *weather.Forecast
+	wxErr     string
+
+	mu            sync.Mutex
+	clk           clock.State
+	lastTag       *productTag
+	network       string
+	announcements weatherSchedule
+	indicator     string
+	haErr         string
 }
 
 func NewApp(env Env) (*App, error) {
@@ -145,7 +146,7 @@ func NewApp(env Env) (*App, error) {
 		network:       "ok",
 		ctx:           context.Background(),
 		events:        make(chan appEvent, 128),
-		mediaGate:     make(chan struct{}, 1),
+		mediaGate:     make(mediaGate, 1),
 		serviceErrors: map[string]string{},
 		aq:            airquality.NewClient(),
 		triggers:      triggers.NewClient(),
@@ -520,117 +521,50 @@ func (a *App) haCommand(c ha.Command) {
 	}
 }
 
-// Clock
-
-func (a *App) chime(hour int) {
-	a.send(rabbit.Command{Action: rabbit.Message, Cancelable: true,
-		Signature: &rabbit.Item{Audio: []string{"clock/signature.mp3"}},
-		Body:      []rabbit.Item{{Audio: []string{fmt.Sprintf("clock/%d/*.mp3", hour)}}},
-	})
-}
-
-var errClockUntrusted = errors.New("l'heure du lapin n'est pas fiable : connectez-le à Internet ou réglez l'heure dans Réglages")
-
-// sayTime announces the nearest hour, only when the clock is exact.
-func (a *App) sayTime() error {
-	q, _, now := a.clockSnapshot()
-	if q != clock.Exact {
-		return errClockUntrusted
-	}
-	now = now.In(a.location())
-	h := now.Hour()
-	if now.Minute() >= 55 {
-		h = (h + 1) % 24
-	}
-	a.chime(h)
-	return nil
-}
-
-func (a *App) clockLoop(ctx context.Context) {
-	for {
-		wait := time.Until(time.Now().Truncate(time.Minute).Add(time.Minute))
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(wait):
-		case <-a.clockKick:
-		}
-		_, _, now := a.clockSnapshot()
-		a.clockTick(now.In(a.location()))
-	}
-}
-
-func (a *App) clockTick(now time.Time) {
-	st := a.store.Get()
-	q, _ := a.clockQuality()
-	a.mu.Lock()
-	act := clock.Decide(st.Clock, now, &a.clk, q)
-	if act.Sleep || act.Wakeup {
-		a.clk.Asleep = nil // wait for the core state
-	}
-	a.mu.Unlock()
-	if act.ClearOverride {
-		a.store.Update(func(s *config.Settings) error { s.Clock.Override = nil; return nil })
-	}
-	sounds := st.Clock.SleepSounds && time.Since(a.started) > time.Minute
-	if act.Sleep {
-		a.stopRadio()
-		go func() {
-			ctx, cancel := context.WithCancel(a.ctx)
-			defer cancel()
-			if a.acquireMedia(ctx) != nil {
-				return
-			}
-			defer func() { <-a.mediaGate }()
-			// The schedule may have changed while an interactive book finished.
-			current := a.store.Get().Clock
-			should := clock.ShouldSleep(current, a.clockNow().In(a.location()))
-			if current.Override != nil {
-				should = *current.Override
-			}
-			if !should {
-				a.mu.Lock()
-				awake := false
-				a.clk.Asleep = &awake
-				a.mu.Unlock()
-				kick(a.clockKick)
-				return
-			}
-			if sounds {
-				c, stop := context.WithTimeout(ctx, time.Minute)
-				a.playOwned(c, sequence("sleep/*.mp3", ""))
-				stop()
-			}
-			a.send(rabbit.Command{Action: rabbit.Sleep})
-		}()
-	}
-	if act.Wakeup {
-		a.send(rabbit.Command{Action: rabbit.Wakeup})
-		if sounds {
-			a.send(rabbit.Command{Action: rabbit.Play, Cancelable: true, Sequence: []rabbit.Item{{Audio: []string{"wakeup/*.mp3"}}}})
-		}
-	}
-	if act.Chime {
-		a.chime(now.Hour())
-	}
-	a.weatherSchedule(now, st)
-}
-
 // Weather
 
-func (a *App) refreshWeather(ctx context.Context) {
+func weatherPlace(cfg config.Weather) weather.Place {
+	return weather.Place{Label: cfg.Location, Latitude: cfg.Latitude, Longitude: cfg.Longitude}
+}
+
+// Reconcile on reads too: a request can arrive before the weather loop sees a settings change.
+// The caller holds wxMu.
+func (a *App) weatherConfigLocked() config.Weather {
 	cfg := a.store.Get().Weather
-	if cfg.Location == "" {
-		a.mu.Lock()
+	if place := weatherPlace(cfg); place != a.wxPlace {
+		a.wxPlace = place
+		a.wxRequest++
 		a.forecast, a.wxErr = nil, ""
-		a.mu.Unlock()
+	}
+	return cfg
+}
+
+func (a *App) currentWeather() (config.Weather, *weather.Forecast, string) {
+	a.wxMu.Lock()
+	defer a.wxMu.Unlock()
+	cfg := a.weatherConfigLocked()
+	return cfg, a.forecast, a.wxErr
+}
+
+func (a *App) refreshWeather(ctx context.Context) {
+	a.wxMu.Lock()
+	cfg := a.weatherConfigLocked()
+	a.wxRequest++
+	request := a.wxRequest
+	a.wxMu.Unlock()
+	if cfg.Location == "" {
 		a.pushInfos()
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	f, err := a.wx.Fetch(ctx, cfg.Latitude, cfg.Longitude)
-	a.mu.Lock()
+	a.wxMu.Lock()
+	a.weatherConfigLocked()
+	if request != a.wxRequest {
+		a.wxMu.Unlock()
+		return
+	}
 	if err != nil {
 		a.wxErr = err.Error()
 		// Keep a recent forecast when the Internet is briefly unavailable.
@@ -640,7 +574,7 @@ func (a *App) refreshWeather(ctx context.Context) {
 	} else {
 		a.forecast, a.wxErr = f, ""
 	}
-	a.mu.Unlock()
+	a.wxMu.Unlock()
 	if err != nil {
 		slog.Warn("weather unavailable", "err", err)
 	}
@@ -648,10 +582,7 @@ func (a *App) refreshWeather(ctx context.Context) {
 }
 
 func (a *App) pushInfos() {
-	cfg := a.store.Get().Weather
-	a.mu.Lock()
-	f := a.forecast
-	a.mu.Unlock()
+	cfg, f, _ := a.currentWeather()
 	wi, ri := weather.Infos(cfg, f)
 	a.send(rabbit.Command{Action: rabbit.Info, InfoID: "weather", Animation: wi})
 	a.send(rabbit.Command{Action: rabbit.Info, InfoID: "weather_rain", Animation: ri})
@@ -670,62 +601,14 @@ func (a *App) weatherLoop(ctx context.Context) {
 }
 
 func (a *App) announceWeather(day int) {
-	a.mu.Lock()
-	stale := a.forecast == nil || time.Since(a.forecast.Fetched) > time.Hour
-	a.mu.Unlock()
-	if stale {
+	cfg, f, _ := a.currentWeather()
+	if f == nil || time.Since(f.Fetched) > time.Hour {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		a.refreshWeather(ctx)
 		cancel()
+		cfg, f, _ = a.currentWeather()
 	}
-	a.mu.Lock()
-	f := a.forecast
-	a.mu.Unlock()
-	a.send(weather.Message(a.store.Get().Weather, f, day))
-}
-
-func (a *App) weatherSchedule(now time.Time, st config.Settings) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	switch st.Weather.Frequency {
-	case 1, 2:
-		if a.nextWeather.IsZero() {
-			a.nextWeather = weather.NextAnnouncement(st.Weather.Frequency, now, rand.IntN)
-		}
-		if now.After(a.nextWeather) {
-			a.nextWeather = weather.NextAnnouncement(st.Weather.Frequency, now, rand.IntN)
-			day := 0
-			if now.Hour() > 18 {
-				day = 1
-			}
-			go a.announceWeather(day)
-		}
-	case 3:
-		a.nextWeather = time.Time{}
-		w, s := clock.Schedule(st.Clock, now)
-		at := func(h config.HM) time.Time {
-			return time.Date(now.Year(), now.Month(), now.Day(), h.Hour, h.Min, 0, 0, now.Location())
-		}
-		wake, bed := at(w), at(s)
-		if now.After(wake) && now.Before(wake.Add(5*time.Minute)) {
-			if !a.wakeupDone {
-				a.wakeupDone = true
-				go a.announceWeather(0)
-			}
-		} else {
-			a.wakeupDone = false
-		}
-		if now.After(bed.Add(-5*time.Minute)) && now.Before(bed) {
-			if !a.bedtimeDone {
-				a.bedtimeDone = true
-				go a.announceWeather(1)
-			}
-		} else {
-			a.bedtimeDone = false
-		}
-	default:
-		a.nextWeather = time.Time{}
-	}
+	a.send(weather.Message(cfg, f, day))
 }
 
 // Network, updates

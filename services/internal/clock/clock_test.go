@@ -36,6 +36,51 @@ func TestScheduleAndChime(t *testing.T) {
 	}
 }
 
+func TestUnknownTimeOnlyAppliesManualOverrides(t *testing.T) {
+	c := config.Defaults().Clock
+	for _, sleep := range []bool{false, true} {
+		current := !sleep
+		st := &State{Asleep: &current, LastChime: -1}
+		c.Override = &sleep
+		for _, hour := range []int{8, 23} {
+			if got := Decide(c, at(28, hour, 0), st, Unknown); got != (Actions{Sleep: sleep, Wakeup: !sleep}) {
+				t.Errorf("override=%t: %+v", sleep, got)
+			}
+		}
+	}
+}
+
+func TestScheduleUsesCivilBoundaryAcrossDST(t *testing.T) {
+	paris, err := time.LoadLocation("Europe/Paris")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := config.Defaults().Clock
+	c.PerDay = true
+	c.Days[5].Wakeup.Hour = 9
+	c.Days[6].Wakeup.Hour = 6
+	for _, tc := range []struct {
+		utc  string
+		want int
+	}{
+		{"2026-03-29T00:59:00Z", 9}, // 01:59 CET
+		{"2026-03-29T01:00:00Z", 6}, // 03:00 CEST
+		{"2026-03-29T01:30:00Z", 6},
+		{"2026-10-25T00:30:00Z", 9}, // first 02:30
+		{"2026-10-25T01:30:00Z", 9}, // second 02:30
+		{"2026-10-25T02:00:00Z", 6},
+	} {
+		instant, err := time.Parse(time.RFC3339, tc.utc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := instant.In(paris)
+		if w, _ := Schedule(c, now); w.Hour != tc.want {
+			t.Errorf("%s: wake hour = %d, want %d", now, w.Hour, tc.want)
+		}
+	}
+}
+
 func TestOverrideAndOvernightSchedule(t *testing.T) {
 	c := config.Defaults().Clock
 	yes := true

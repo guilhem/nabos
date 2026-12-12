@@ -90,7 +90,7 @@ func (a *App) playRadio(ctx context.Context, station string) error {
 	if err != nil {
 		return errors.New("lapin occupé")
 	}
-	defer func() { <-a.mediaGate }()
+	defer a.mediaGate.release()
 	state, initialized := a.rabbit.State()
 	if !initialized || !a.rabbit.Ready() || state.State == "asleep" {
 		return errors.New("lapin endormi ou indisponible")

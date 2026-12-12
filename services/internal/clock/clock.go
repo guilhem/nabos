@@ -13,8 +13,11 @@ func Schedule(c config.Clock, now time.Time) (wakeup, sleep config.HM) {
 	if !c.PerDay {
 		return c.Wakeup, c.Sleep
 	}
-	day := now.Add(-3 * time.Hour).Weekday()
-	d := c.Days[(int(day)+6)%7] // Monday first
+	day := int(now.Weekday())
+	if now.Hour() < 3 { // Civil time, even when the clock skips or repeats an hour.
+		day--
+	}
+	d := c.Days[(day+6)%7] // Monday first
 	return d.Wakeup, d.Sleep
 }
 
@@ -56,6 +59,10 @@ const (
 func Decide(c config.Clock, now time.Time, st *State, q Quality) Actions {
 	var a Actions
 	if q == Unknown {
+		// A manual request needs no wall clock. Only a trusted schedule can clear it.
+		if c.Override != nil && st.Asleep != nil && *c.Override != *st.Asleep {
+			a.Sleep, a.Wakeup = *c.Override, !*c.Override
+		}
 		return a
 	}
 	should := ShouldSleep(c, now)

@@ -133,6 +133,31 @@ func TestRestartAppliesClockSchedule(t *testing.T) {
 	}
 }
 
+func TestManualSleepAndWakeWithoutTime(t *testing.T) {
+	a := testApp(t)
+	f := appFixture(t, a)
+	f.Mu.Lock()
+	f.ClockQuality = "unknown"
+	f.Mu.Unlock()
+	startNative(t, a)
+	ctx, cancel := context.WithCancel(a.ctx)
+	done := make(chan struct{})
+	go func() { defer close(done); a.clockLoop(ctx) }()
+	t.Cleanup(func() { cancel(); <-done })
+	for _, tc := range []struct{ action, want string }{{"sleep", "asleep"}, {"wakeup", "idle"}} {
+		req := httptest.NewRequest(http.MethodPost, "/action", strings.NewReader("name="+tc.action))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		a.action(httptest.NewRecorder(), req)
+		pynabWait(t, tc.action+" without time", 2*time.Second, func() bool {
+			state, _ := a.rabbit.State()
+			return state.State == tc.want
+		})
+		if v := a.store.Get().Clock.Override; v == nil || *v != (tc.action == "sleep") {
+			t.Fatalf("%s: override not preserved", tc.action)
+		}
+	}
+}
+
 func TestManualClockOverrideSurvivesTimeRecovery(t *testing.T) {
 	a := testApp(t)
 	f := appFixture(t, a)
@@ -148,7 +173,7 @@ func TestManualClockOverrideSurvivesTimeRecovery(t *testing.T) {
 			a.setOverride(false)
 		}
 		a.onState(rabbit.State{State: "idle"})
-		a.clockTick(now)
+		a.clockTick()
 		if override := a.store.Get().Clock.Override; override == nil || *override {
 			t.Fatalf("%s: cleared a manual wakeup requested during this boot", source)
 		}

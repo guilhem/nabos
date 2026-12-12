@@ -96,93 +96,6 @@ func (a *App) serviceError(name string, err error) {
 	}
 }
 
-func (a *App) acquireMedia(ctx context.Context) error {
-	select {
-	case a.mediaGate <- struct{}{}:
-		a.agent.mu.Lock()
-		blocked := a.agent.recovering || a.agent.held
-		a.agent.mu.Unlock()
-		if blocked {
-			<-a.mediaGate
-			return errors.New("maintenance en cours")
-		}
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func (a *App) stopRadio() {
-	a.mu.Lock()
-	cancel := a.radioCancel
-	a.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-}
-
-// Results are not retained: a lost core cannot finish any of its old media.
-func (a *App) stopMedia() {
-	a.stopInteraction()
-	a.stopRadio()
-	a.mu.Lock()
-	cancel := a.mediaCancel
-	a.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-}
-
-// All media passes through this gate. Interactive sequences keep it between
-// chapters, so a chime cannot slip between a book's cancellation and next page.
-func (a *App) media(ctx context.Context, command rabbit.Command, wait time.Duration) error {
-	a.stopRadio()
-	queueCtx, cancel := context.WithTimeout(ctx, cmdTTL)
-	err := a.acquireMedia(queueCtx)
-	cancel()
-	if err != nil {
-		return err
-	}
-	defer func() { <-a.mediaGate }()
-	ctx, cancel = context.WithTimeout(ctx, wait)
-	defer cancel()
-	return a.playOwned(ctx, command)
-}
-
-func (a *App) cancelMedia(id string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	result, err := a.rabbit.Do(ctx, rabbit.Command{Action: rabbit.Cancel, Target: id, Deadline: time.Now().Add(3 * time.Second)})
-	if err == nil {
-		err = result.Err()
-	}
-	if err != nil {
-		slog.Debug("cancel command", "err", err)
-	}
-	return err
-}
-
-func (a *App) playOwned(ctx context.Context, command rabbit.Command) error {
-	// Callers hold mediaGate, so this handle belongs to the only active play.
-	ctx, cancel := context.WithCancel(ctx)
-	a.mu.Lock()
-	a.mediaCancel = cancel
-	a.mu.Unlock()
-	defer func() {
-		cancel()
-		a.mu.Lock()
-		a.mediaCancel = nil
-		a.mu.Unlock()
-	}()
-	command.ID, command.Deadline = rabbit.NewID(), time.Now().Add(cmdTTL)
-	r, err := a.rabbit.Do(ctx, command)
-	if err != nil {
-		a.cancelMedia(command.ID)
-		return err
-	}
-	return r.Err()
-}
-
 func (a *App) servicesLoop(ctx context.Context) {
 	go a.airQualityLoop(ctx)
 	go a.mastodonLoop(ctx)
@@ -341,7 +254,7 @@ func (a *App) startInteraction(kind, data string) error {
 	}
 	state, initialized := a.rabbit.State()
 	if !initialized || !a.rabbit.Ready() || state.State != "idle" {
-		<-a.mediaGate
+		a.mediaGate.release()
 		return errors.New("lapin occupé ou endormi")
 	}
 	ctx, cancel = context.WithCancel(a.ctx)
@@ -350,7 +263,7 @@ func (a *App) startInteraction(kind, data string) error {
 	a.interaction = s
 	a.mu.Unlock()
 	go func() {
-		defer func() { <-a.mediaGate }()
+		defer a.mediaGate.release()
 		var err error
 		if kind == "book" {
 			err = a.readBook(s, data)
