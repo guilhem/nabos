@@ -387,10 +387,11 @@ func (a *App) healthz(w http.ResponseWriter, r *http.Request) {
 func (a *App) home(w http.ResponseWriter, r *http.Request) {
 	state, online := a.rabbit.State()
 	_, clk := a.clockQuality()
+	_, forecast, wxErr := a.currentWeather()
 	a.mu.Lock()
 	data := map[string]any{
 		"Rabbit": state, "Online": online && a.rabbit.Ready(), "Network": a.network,
-		"Forecast": a.forecast, "WeatherError": a.wxErr, "HA": a.ha.Connected(), "HAError": a.haErr,
+		"Forecast": forecast, "WeatherError": wxErr, "HA": a.ha.Connected(), "HAError": a.haErr,
 		"Recovered": a.store.Recovered, "Version": a.env.Version, "Clock": clk,
 	}
 	a.mu.Unlock()
@@ -523,6 +524,9 @@ func (a *App) saveSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if st.Weather != old.Weather {
+		if weatherPlace(st.Weather) != weatherPlace(old.Weather) {
+			a.pushInfos() // Clear previous location's LEDs before the next network request.
+		}
 		kick(a.weatherKick)
 		kick(a.airKick)
 	}

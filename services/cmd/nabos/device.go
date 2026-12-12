@@ -50,10 +50,8 @@ func (m *maintenanceAgent) Acquire(sender dbus.Sender, operation string) (string
 	}
 	acquired := false
 	if !m.held {
-		select {
-		case m.app.mediaGate <- struct{}{}:
-			acquired = true
-		default:
+		acquired = m.app.mediaGate.tryAcquire()
+		if !acquired {
 			return "", dbus.MakeFailedError(errors.New("media busy"))
 		}
 	}
@@ -63,7 +61,7 @@ func (m *maintenanceAgent) Acquire(sender dbus.Sender, operation string) (string
 	m.app.mu.Unlock()
 	if !initialized || busy || state.Playing != nil || state.State != "idle" && state.State != "asleep" {
 		if acquired {
-			<-m.app.mediaGate
+			m.app.mediaGate.release()
 		}
 		return "", dbus.MakeFailedError(errors.New("rabbit not idle"))
 	}
@@ -133,7 +131,7 @@ func (m *maintenanceAgent) resume(owner string) *dbus.Error {
 		}
 		return dbus.NewError("org.freedesktop.DBus.Error.AccessDenied", nil)
 	}
-	<-m.app.mediaGate
+	m.app.mediaGate.release()
 	m.held, m.recovering, m.token, m.operation, m.owner = false, false, "", "", ""
 	kick(m.app.clockKick)
 	go m.app.restoreRabbit()
@@ -188,11 +186,7 @@ func (m *maintenanceAgent) holdRecovery() {
 	_ = m.app.rabbit.SetMaintenance(ctx, true)
 	m.token, m.operation, m.owner = "", "", ""
 	if !m.held {
-		select {
-		case m.app.mediaGate <- struct{}{}:
-			m.held = true
-		default:
-		}
+		m.held = m.app.mediaGate.tryAcquire()
 	}
 }
 func (m *maintenanceAgent) recover(ctx context.Context) {
@@ -202,10 +196,8 @@ func (m *maintenanceAgent) recover(ctx context.Context) {
 		return
 	}
 	if !m.held {
-		select {
-		case m.app.mediaGate <- struct{}{}:
-			m.held = true
-		default:
+		m.held = m.app.mediaGate.tryAcquire()
+		if !m.held {
 			return
 		}
 	}

@@ -25,6 +25,7 @@ Les [essais Zero 2 W du 30 septembre 2026](qualification-zero2-2026-09-30.md) co
 - [ ] Interface de mise à jour après le premier flash : choix d'une version, canaux Stable/Test, réglages conservés et automatique désactivé par défaut.
 - [ ] Automatique nocturne : heure fiable, fin des lectures/radio/voix, créneau traversant minuit, désactivation avant redémarrage et une seule tentative par créneau.
 - [ ] Reprise après redémarrage de device-core ou nabos et coupure en fin d'installation : aucune seconde écriture ni redémarrage intempestif ; échec ou rollback visible dans l'interface, version exclue de l'automatique, réessai manuel possible.
+- [ ] Record [Zero W runtime measurements](runtime-measurements.md) with and without Home Assistant.
 - [ ] Horloge, sommeil, lecture et RFID utilisables sans Internet ni Home Assistant.
 - [ ] Tai-chi et surprises : programmation, langues, déclenchement manuel, sommeil et redémarrage ; tags pynab existants et nouvellement écrits.
 - [ ] Boule magique au clic puis maintien ; récupération administrateur uniquement après deux clics puis maintien de 10 secondes, sans extinction accidentelle.

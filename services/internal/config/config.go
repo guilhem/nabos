@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"maps"
 	"os"
@@ -238,6 +237,7 @@ type Store struct {
 	path         string
 	mu           sync.Mutex
 	cur          Settings
+	document     map[string]any // present only for compatible extensions from a newer slot
 	initialSetup bool
 	// Recovered is set when a corrupt file was moved aside at load.
 	Recovered string
@@ -246,6 +246,7 @@ type Store struct {
 // Open loads path. A missing file gives defaults; an unreadable or invalid
 // file is renamed to <path>.corrupt-<unix> and defaults are used, so a damaged
 // SD card sector never prevents the rabbit from starting.
+// An unsupported version is left in place and cannot be opened for writes.
 func Open(path string) (*Store, error) {
 	st := &Store{path: path, cur: Defaults()}
 	raw, err := os.ReadFile(path)
@@ -255,14 +256,34 @@ func Open(path string) (*Store, error) {
 	}
 	if err == nil {
 		s := Defaults()
-		decoder := json.NewDecoder(bytes.NewReader(raw))
-		decoder.DisallowUnknownFields()
-		if err = decoder.Decode(&s); err == nil {
-			if decoder.Decode(new(any)) != io.EOF {
-				err = errors.New("trailing application settings data")
-			} else {
-				err = s.Validate()
+		var header struct {
+			Version *int `json:"version"`
+		}
+		if err = json.Unmarshal(raw, &header); err == nil && header.Version == nil {
+			err = errors.New("missing application settings version")
+		} else if err == nil && *header.Version != Version {
+			return nil, fmt.Errorf("unsupported application settings version %d", *header.Version)
+		}
+		if err == nil {
+			decoder := json.NewDecoder(bytes.NewReader(raw))
+			decoder.DisallowUnknownFields()
+			if err = decoder.Decode(&s); err != nil {
+				// A compatible newer slot may have added fields. Still decode and
+				// validate every known field; keep additions outside the typed settings.
+				s = Defaults()
+				if err = json.Unmarshal(raw, &s); err == nil {
+					st.document, err = decodeDocument(raw)
+					for key := range st.document {
+						switch strings.ToLower(key) {
+						case "locale", "timezone", "volume", "auto_check_updates", "auto_check", "updates", "voice_enabled":
+							err = fmt.Errorf("legacy system setting %q", key)
+						}
+					}
+				}
 			}
+		}
+		if err == nil {
+			err = s.Validate()
 		}
 		if err == nil {
 			st.cur = s
@@ -275,6 +296,7 @@ func Open(path string) (*Store, error) {
 		return nil, fmt.Errorf("settings unreadable (%v) and cannot be moved aside: %w", err, rerr)
 	}
 	st.Recovered = aside
+	st.document = nil
 	st.loadInitialSetup(false)
 	return st, nil
 }
@@ -344,11 +366,11 @@ func (st *Store) Update(fn func(*Settings) error) (Settings, error) {
 	if err := next.Validate(); err != nil {
 		return clone(st.cur), err
 	}
-	return st.commit(next, writeAtomic)
+	return st.commit(next, WriteFile)
 }
 
 // Called with mu held. An uncertain reply must not erase a visible commit later.
-func (st *Store) commit(next Settings, write func(string, Settings) error) (Settings, error) {
+func (st *Store) commit(next Settings, write func(string, []byte) error) (Settings, error) {
 	if next.Admin.Hash != "" || st.cur.Admin.Hash != "" {
 		// Seal before the settings write. An uncertain reply may mean the new
 		// password was persisted, and an older slot can later erase the hash.
@@ -356,25 +378,77 @@ func (st *Store) commit(next Settings, write func(string, Settings) error) (Sett
 			return clone(st.cur), err
 		}
 	}
-	err := write(st.path, next)
+	expected, err := json.MarshalIndent(next, "", "  ")
+	if err != nil {
+		return clone(st.cur), err
+	}
+	var merged map[string]any
+	if st.document != nil {
+		merged, err = decodeDocument(expected)
+		if err != nil {
+			return clone(st.cur), err
+		}
+		preserveAdditions(merged, st.document, false)
+		expected, err = json.MarshalIndent(merged, "", "  ")
+		if err != nil {
+			return clone(st.cur), err
+		}
+	}
+	expected = append(expected, '\n')
+	err = write(st.path, expected)
 	visible := err == nil
 	if !visible {
 		raw, readErr := os.ReadFile(st.path)
-		expected, encodeErr := json.MarshalIndent(next, "", "  ")
-		visible = readErr == nil && encodeErr == nil && bytes.Equal(bytes.TrimSpace(raw), expected)
+		visible = readErr == nil && bytes.Equal(raw, expected)
 	}
 	if visible {
 		st.cur = clone(next)
+		st.document = merged
 	}
 	return clone(st.cur), err
 }
 
-func writeAtomic(path string, s Settings) error {
-	raw, err := json.MarshalIndent(s, "", "  ")
-	if err != nil {
-		return err
+func decodeDocument(raw []byte) (map[string]any, error) {
+	var doc map[string]any
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.UseNumber() // unknown integer identifiers may exceed float64 precision
+	err := d.Decode(&doc)
+	return doc, err
+}
+
+// Settings objects have fixed fields, except tags, whose keys are user data.
+// A deleted tag must stay deleted. Fixed arrays (clock.days) match by index.
+func preserveAdditions(current, previous any, tags bool) {
+	switch dst := current.(type) {
+	case map[string]any:
+		src, _ := previous.(map[string]any)
+		for k, v := range src {
+			key := k
+			if _, ok := dst[key]; !ok {
+				if tags {
+					continue
+				}
+				// encoding/json accepts case-insensitive struct field names.
+				// Never reinsert a stale alias of a known field (notably Admin).
+				for name := range dst {
+					if strings.EqualFold(name, k) {
+						key = name
+						break
+					}
+				}
+				if _, known := dst[key]; !known {
+					dst[key] = v
+					continue
+				}
+			}
+			preserveAdditions(dst[key], v, key == "tags" && !tags)
+		}
+	case []any:
+		src, _ := previous.([]any)
+		for i := range min(len(src), len(dst)) {
+			preserveAdditions(dst[i], src[i], false)
+		}
 	}
-	return WriteFile(path, append(raw, '\n'))
 }
 
 // WriteFile replaces a private configuration file atomically and durably.

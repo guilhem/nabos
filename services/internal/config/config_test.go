@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -83,8 +84,105 @@ func TestUpdateIsAtomicAndValidated(t *testing.T) {
 	}
 }
 
-func TestApplicationSchemaRejectsSystemAndOldConfiguration(t *testing.T) {
-	for _, raw := range []string{`{"version":2}`, `{"version":1,"locale":"fr_FR"}`, `{"version":1,"auto_check_updates":false}`, `{"version":1} {"volume":33}`} {
+func TestApplicationAdditiveFieldsSurviveOlderWrites(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "application.json")
+	raw := `{"version":1,"clock":{"days":[{"extra":42}]},"weather":{"future_id":9007199254740993},"ears":[7,9],"future_option":{"enabled":true,"nested":{"value":"keep"}},"future_map":{"removed":"old"},"future_array":["first"],"tags":{"d0:02:18:00:00:00:00:01":{"app":"ifttt","value":"event"}}}`
+	if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Recovered != "" || st.Get().Ears != [2]int{7, 9} {
+		t.Fatalf("open additive settings: %v %+v", err, st.Get())
+	}
+	if _, err := st.Update(func(s *Settings) error { s.Ears = [2]int{4, 5}; delete(s.Tags, "d0:02:18:00:00:00:00:01"); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a newer slot editing a nested additive object and array, then
+	// an older slot changing an unrelated setting.
+	if _, err := Open(path); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var document map[string]json.RawMessage
+	if err := json.Unmarshal(data, &document); err != nil {
+		t.Fatal(err)
+	}
+	document["future_option"] = json.RawMessage(`{"enabled":true,"nested":{"value":"keep","added":true}}`)
+	document["future_array"] = json.RawMessage(`["first","second"]`)
+	data, err = json.Marshal(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	older, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := older.Update(func(s *Settings) error { s.Ears = [2]int{6, 8}; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	re, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if re.Recovered != "" || re.Get().Ears != [2]int{6, 8} || len(re.Get().Tags) != 0 {
+		t.Fatalf("reload older update: %v %+v", err, re.Get())
+	}
+	var got map[string]any
+	data, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := got["future_option"]; !ok {
+		t.Fatal("additive field was discarded")
+	}
+	if got["future_map"] == nil {
+		t.Fatal("additive map was discarded")
+	}
+
+	// A second compatible slot edits a nested additive object and array. The
+	// first slot must retain both edits without replacing the containing objects.
+	var future struct {
+		Clock struct {
+			Days []struct {
+				Extra int `json:"extra"`
+			} `json:"days"`
+		} `json:"clock"`
+		Weather struct {
+			ID int64 `json:"future_id"`
+		} `json:"weather"`
+		Option struct {
+			Nested struct {
+				Value string `json:"value"`
+				Added bool   `json:"added"`
+			} `json:"nested"`
+		} `json:"future_option"`
+		Array []string `json:"future_array"`
+	}
+	if err := json.Unmarshal(data, &future); err != nil {
+		t.Fatal(err)
+	}
+	if len(future.Clock.Days) == 0 || future.Clock.Days[0].Extra != 42 || future.Weather.ID != 9007199254740993 {
+		t.Fatalf("lost nested additions: %+v", future)
+	}
+	if future.Option.Nested.Value != "keep" || !future.Option.Nested.Added || strings.Join(future.Array, ",") != "first,second" {
+		t.Fatalf("nested additions or array edit lost: %+v", future)
+	}
+}
+
+func TestApplicationSchemaRejectsSystemAndTrailingData(t *testing.T) {
+	for _, raw := range []string{`null`, `{"version":1,"locale":"fr_FR"}`, `{"version":1,"auto_check_updates":false}`, `{"version":1} {"volume":33}`} {
 		path := filepath.Join(t.TempDir(), "application.json")
 		os.WriteFile(path, []byte(raw), 0600)
 		st, err := Open(path)
@@ -197,9 +295,9 @@ func TestUncertainWritePreservesVisibleAdministrator(t *testing.T) {
 			next.Admin.Hash = "persisted-admin-proof"
 			uncertain := errors.New("directory fsync failed after rename")
 			st.mu.Lock()
-			_, err = st.commit(next, func(path string, settings Settings) error {
+			_, err = st.commit(next, func(path string, settings []byte) error {
 				if renamed {
-					if err := writeAtomic(path, settings); err != nil {
+					if err := WriteFile(path, settings); err != nil {
 						return err
 					}
 				}
@@ -219,6 +317,9 @@ func TestUncertainWritePreservesVisibleAdministrator(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if reopened.Recovered != "" {
+				t.Fatalf("later update recovered settings unexpectedly: %s", reopened.Recovered)
+			}
 			want := Admin{}
 			if renamed {
 				want = next.Admin
@@ -230,5 +331,26 @@ func TestUncertainWritePreservesVisibleAdministrator(t *testing.T) {
 				t.Fatal("uncertain commit reopened the journal after restart")
 			}
 		})
+	}
+}
+func writeAtomic(path string, s Settings) error {
+	raw, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		return err
+	}
+	return WriteFile(path, append(raw, '\n'))
+}
+
+func TestUnsupportedVersionRemainsInPlace(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "application.json")
+	raw := `{"version":2,"admin":{"hash":"new-format"}}`
+	if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := Open(path); err == nil || st != nil {
+		t.Fatal("unsupported document opened for writes")
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != raw {
+		t.Fatal("unsupported document replaced", err)
 	}
 }

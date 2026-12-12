@@ -57,7 +57,7 @@ func TestDiscoveryWaitsForCommandSubscriptions(t *testing.T) {
 
 // Model a consumer acting at the first discovery: a non-retained command is
 // forwarded only if its subscription already exists, and is otherwise lost.
-func discoveryBroker(t *testing.T, b *Bridge, reason byte, name string) (<-chan *packets.Publish, <-chan struct{}, config.HomeAssistant) {
+func discoveryBroker(t *testing.T, b *Bridge, reason byte, name string, ack ...func(*packets.Publish) bool) (<-chan *packets.Publish, <-chan struct{}, config.HomeAssistant) {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -118,6 +118,9 @@ func discoveryBroker(t *testing.T, b *Bridge, reason byte, name string) (<-chan 
 				}
 				if pub.Topic == b.topic("availability") && string(pub.Payload) == "online" {
 					advertised <- pub
+				}
+				if len(ack) > 0 && !ack[0](pub) {
+					continue
 				}
 				if pub.QoS == 1 {
 					reply = packets.NewControlPacket(packets.PUBACK)
@@ -244,6 +247,134 @@ func TestCommandsAreValidated(t *testing.T) {
 	for _, name := range []string{"taichi", "surprise", "eightball", "airquality", "carrot", "birthday", "autopromo", "weather_tomorrow"} {
 		if _, ok := b.ParseCommand("nabos/nabos_test/"+name+"/press", []byte("PRESS")); !ok {
 			t.Fatal("voice action refused", name)
+		}
+	}
+}
+
+func TestDelayedAcknowledgement(t *testing.T) {
+	b := &Bridge{Node: "test"}
+	events := make(chan *packets.Publish, 10)
+	release := make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	discoveryBroker(t, b, 0, "test", func(p *packets.Publish) bool {
+		if strings.HasPrefix(p.Topic, "homeassistant/") {
+			return true
+		}
+		events <- p
+		if p.Topic == b.topic("button") {
+			<-release
+		}
+		return true
+	})
+	defer unblock()
+	expect := func(sub, body string, retain bool) {
+		t.Helper()
+		select {
+		case got := <-events:
+			if got.Topic != b.topic(sub) || got.Retain != retain || !strings.Contains(string(got.Payload), body) {
+				t.Fatalf("want %s %s retained=%t, got %s %s retained=%t", sub, body, retain, got.Topic, got.Payload, got.Retain)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("missing", sub)
+		}
+	}
+	expect("availability", "online", true)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		b.Button("click")
+		tag := map[string]any{"id": "first"}
+		b.Tag(tag)
+		tag["id"] = "changed"
+		b.Button("hold")
+		b.State("asleep", 42, 1, 2)
+	}()
+	expect("button", "click", false)
+	select {
+	case <-done:
+	case <-time.After(500 * time.Millisecond):
+		unblock()
+		<-done
+		t.Fatal("publication blocked on PUBACK")
+	}
+	unblock()
+	expect("rfid", "first", true)
+	expect("button", "hold", false)
+	expect("state", "asleep", true)
+	b.Stop()
+	expect("availability", "offline", true)
+}
+
+func TestSwitchDiscardsPendingEventsAndReplaysState(t *testing.T) {
+	b := &Bridge{Node: "switch"}
+	blocked := make(chan struct{}, 1)
+	online := make(chan struct{})
+	discoveryBroker(t, b, 0, "first", func(p *packets.Publish) bool {
+		if p.Topic == b.topic("availability") && string(p.Payload) == "online" {
+			close(online)
+		}
+		if p.Topic == b.topic("button") {
+			blocked <- struct{}{}
+			return false
+		}
+		return true
+	})
+	b.State("idle", 1, 2, 3)
+	// Wait until the first session can take events, then stall it on a PUBACK.
+	select {
+	case <-online:
+	case <-time.After(2 * time.Second):
+		t.Fatal("not connected")
+	}
+	b.Button("click")
+	select {
+	case <-blocked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first event missing")
+	}
+	b.Tag(map[string]any{"id": "private"})
+	b.State("asleep", 4, 5, 6)
+	received := make(chan *packets.Publish, 5)
+	discoveryBroker(t, b, 0, "second", func(p *packets.Publish) bool {
+		if strings.HasPrefix(p.Topic, b.topic("")) && p.Topic != b.topic("availability") {
+			received <- p
+		}
+		return true
+	})
+	select {
+	case got := <-received:
+		if got.Topic != b.topic("state") || !got.Retain || !strings.Contains(string(got.Payload), "asleep") {
+			t.Fatal(got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no state on new session")
+	}
+	b.Button("hold")
+	select {
+	case got := <-received:
+		if got.Topic != b.topic("button") || !strings.Contains(string(got.Payload), "hold") {
+			t.Fatal(got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no new event")
+	}
+}
+
+func TestOutboxOverload(t *testing.T) {
+	var out outbox
+	out.enqueue("state", []byte("old"))
+	out.enqueue("rfid", []byte("tag"))
+	for i := range 2 * maxPending {
+		out.enqueue("button", []byte{byte(i)})
+	}
+	out.enqueue("state", []byte("new"))
+	if len(out.pending) != maxPending || string(out.pending[0].raw) != "tag" || string(out.pending[maxPending-1].raw) != "new" {
+		t.Fatal(out.pending)
+	}
+	for i, p := range out.pending[1 : maxPending-1] {
+		if p.sub != "button" || int(p.raw[0]) != maxPending+2+i {
+			t.Fatal(out.pending)
 		}
 	}
 }
