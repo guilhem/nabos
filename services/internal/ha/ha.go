@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -27,11 +28,12 @@ type Bridge struct {
 	Node, Model, Version string
 	OnCommand            func(Command)
 
-	mu     sync.Mutex
-	cm     *autopaho.ConnectionManager
-	cancel context.CancelFunc
-	prefix string
-	last   map[string][]byte
+	lifecycle sync.Mutex // serialize Start and Stop, never used by local publishers
+	mu        sync.Mutex
+	cm        *autopaho.ConnectionManager
+	cancel    context.CancelFunc
+	out       *outbox
+	state     []byte
 }
 
 func (b *Bridge) topic(s string) string { return "nabos/" + b.Node + "/" + s }
@@ -108,7 +110,9 @@ func (b *Bridge) ParseCommand(topic string, payload []byte) (Command, bool) {
 
 // Start (re)connects to the Home Assistant broker described by cfg.
 func (b *Bridge) Start(cfg config.HomeAssistant, name string) error {
-	b.Stop()
+	b.lifecycle.Lock()
+	defer b.lifecycle.Unlock()
+	b.stop()
 	if !cfg.Enabled {
 		return nil
 	}
@@ -124,7 +128,30 @@ func (b *Bridge) Start(cfg config.HomeAssistant, name string) error {
 		ConnectPassword:               []byte(cfg.Password),
 		WillMessage:                   &paho.WillMessage{Topic: b.topic("availability"), Payload: []byte("offline"), QoS: 1, Retain: true},
 		OnConnectionUp: func(cm *autopaho.ConnectionManager, _ *paho.Connack) {
-			go b.announce(ctx, cm, prefix, name)
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			if ctx.Err() != nil || b.cancel == nil {
+				return
+			}
+			workerCtx, stop := context.WithCancel(ctx)
+			out := &outbox{cancel: stop, done: make(chan struct{}), wake: make(chan struct{}, 1)}
+			b.out = out
+			if b.state != nil {
+				out.enqueue("state", b.state)
+			}
+			go b.run(workerCtx, cm, out, prefix, name)
+		},
+		OnConnectionDown: func() bool {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			if ctx.Err() != nil || b.cancel == nil {
+				return false
+			}
+			if b.out != nil {
+				b.out.cancel()
+				b.out = nil
+			}
+			return true
 		},
 		OnConnectError: func(err error) { slog.Warn("Home Assistant broker", "err", err) },
 		ClientConfig: paho.ClientConfig{
@@ -137,13 +164,19 @@ func (b *Bridge) Start(cfg config.HomeAssistant, name string) error {
 			}},
 		},
 	}
+	b.mu.Lock()
+	b.cancel = cancel
+	b.mu.Unlock()
 	cm, err := autopaho.NewConnection(ctx, cc)
 	if err != nil {
 		cancel()
+		b.mu.Lock()
+		b.cancel = nil
+		b.mu.Unlock()
 		return err
 	}
 	b.mu.Lock()
-	b.cm, b.cancel, b.prefix = cm, cancel, prefix
+	b.cm = cm
 	b.mu.Unlock()
 	return nil
 }
@@ -158,43 +191,101 @@ func (b *Bridge) announce(ctx context.Context, cm *autopaho.ConnectionManager, p
 	}
 	for topic, cfg := range b.Discovery(prefix, name) {
 		raw, _ := json.Marshal(cfg)
-		cm.Publish(ctx, &paho.Publish{Topic: topic, QoS: 1, Retain: true, Payload: raw})
+		if _, err := cm.Publish(ctx, &paho.Publish{Topic: topic, QoS: 1, Retain: true, Payload: raw}); err != nil {
+			return
+		}
 	}
 	cm.Publish(ctx, &paho.Publish{Topic: b.topic("availability"), QoS: 1, Retain: true, Payload: []byte("online")})
-	b.mu.Lock()
-	raw, ok := b.last["state"]
-	b.mu.Unlock()
-	if ok {
-		cm.Publish(ctx, &paho.Publish{Topic: b.topic("state"), QoS: 1, Retain: true, Payload: raw})
+}
+
+// One FIFO per live connection, protected by Bridge.mu. Never forward a
+// previous connection's pending gestures or tags after a reconnect.
+const maxPending = 32
+
+type publication struct {
+	sub string
+	raw []byte
+}
+type outbox struct {
+	pending []publication
+	wake    chan struct{}
+	cancel  context.CancelFunc
+	done    chan struct{}
+}
+
+func (o *outbox) enqueue(sub string, raw []byte) {
+	// State is a snapshot, not an event. Keep only the newest version.
+	if sub == "state" {
+		o.pending = slices.DeleteFunc(o.pending, func(p publication) bool { return p.sub == "state" })
+	}
+	// Drop the oldest event on overload, protecting both retained snapshots.
+	if len(o.pending) == maxPending {
+		lastTag := -1
+		for i, p := range o.pending {
+			if p.sub == "rfid" {
+				lastTag = i
+			}
+		}
+		oldest := 0
+		for oldest == lastTag || o.pending[oldest].sub == "state" {
+			oldest++
+		}
+		o.pending = slices.Delete(o.pending, oldest, oldest+1)
+	}
+	o.pending = append(o.pending, publication{sub, raw})
+	select {
+	case o.wake <- struct{}{}:
+	default:
 	}
 }
 
-func (b *Bridge) publish(sub string, retain bool, v any) {
-	raw, _ := json.Marshal(v)
-	b.mu.Lock()
-	if b.last == nil {
-		b.last = map[string][]byte{}
+func (b *Bridge) run(ctx context.Context, cm *autopaho.ConnectionManager, out *outbox, prefix, name string) {
+	defer close(out.done)
+	b.announce(ctx, cm, prefix, name)
+	for ctx.Err() == nil {
+		b.mu.Lock()
+		if len(out.pending) == 0 {
+			b.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return
+			case <-out.wake:
+				continue
+			}
+		}
+		p := out.pending[0]
+		out.pending = slices.Delete(out.pending, 0, 1)
+		b.mu.Unlock()
+		request, cancel := context.WithTimeout(ctx, 5*time.Second)
+		cm.Publish(request, &paho.Publish{Topic: b.topic(p.sub), QoS: 1, Retain: p.sub != "button", Payload: p.raw})
+		cancel()
 	}
-	b.last[sub] = raw
-	cm := b.cm
-	b.mu.Unlock()
-	if cm == nil {
+}
+
+func (b *Bridge) publish(sub string, v any) {
+	raw, err := json.Marshal(v)
+	if err != nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	cm.Publish(ctx, &paho.Publish{Topic: b.topic(sub), QoS: 1, Retain: retain, Payload: raw})
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if sub == "state" {
+		b.state = raw
+	}
+	if b.out != nil {
+		b.out.enqueue(sub, raw)
+	}
 }
 
 func (b *Bridge) State(state string, volume, left, right int) {
-	b.publish("state", true, map[string]any{"state": state, "volume": volume, "left_ear": left, "right_ear": right})
+	b.publish("state", map[string]any{"state": state, "volume": volume, "left_ear": left, "right_ear": right})
 }
 
 func (b *Bridge) Button(event string) {
-	b.publish("button", false, map[string]string{"event_type": event})
+	b.publish("button", map[string]string{"event_type": event})
 }
 
-func (b *Bridge) Tag(tag map[string]any) { b.publish("rfid", true, tag) }
+func (b *Bridge) Tag(tag map[string]any) { b.publish("rfid", tag) }
 
 func (b *Bridge) Connected() bool {
 	b.mu.Lock()
@@ -209,12 +300,25 @@ func (b *Bridge) Connected() bool {
 }
 
 func (b *Bridge) Stop() {
+	b.lifecycle.Lock()
+	defer b.lifecycle.Unlock()
+	b.stop()
+}
+
+func (b *Bridge) stop() {
 	b.mu.Lock()
-	cm, cancel := b.cm, b.cancel
-	b.cm, b.cancel = nil, nil
+	cm, cancel, out := b.cm, b.cancel, b.out
+	b.cm, b.cancel, b.out = nil, nil, nil
 	b.mu.Unlock()
 	if cm != nil {
 		ctx, c := context.WithTimeout(context.Background(), 2*time.Second)
+		if out != nil {
+			out.cancel()
+			select {
+			case <-out.done:
+			case <-ctx.Done():
+			}
+		}
 		cm.Publish(ctx, &paho.Publish{Topic: b.topic("availability"), QoS: 1, Retain: true, Payload: []byte("offline")})
 		cm.Disconnect(ctx)
 		c()

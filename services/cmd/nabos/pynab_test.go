@@ -11,6 +11,17 @@ import (
 	"github.com/guilhem/nabos/services/internal/pynab"
 )
 
+func TestCancelledMediaRequestCannotReserveGate(t *testing.T) {
+	a := testApp(t)
+	ctx, cancel := context.WithCancel(a.ctx)
+	cancel()
+	for range 32 {
+		if err := a.acquireMedia(ctx); err != context.Canceled || len(a.mediaGate) != 0 {
+			t.Fatalf("cancelled request: err=%v, gate held=%d", err, len(a.mediaGate))
+		}
+	}
+}
+
 func TestRandomSchedulesPersistAndSkipExpiredJobs(t *testing.T) {
 	a := testApp(t)
 	now := time.Now().UTC()

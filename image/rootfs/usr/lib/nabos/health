@@ -16,6 +16,8 @@ rm -f "$MARKER"
 . "${NABOS_PERSIST_LIB:-/usr/lib/nabos/persist.sh}"
 
 slot=
+# Kernel command-line arguments are words, not lines.
+# shellcheck disable=SC2013
 for arg in $(cat "$CMDLINE"); do
 	case $arg in rauc.slot=*) slot=${arg#rauc.slot=} ;; esac
 done
@@ -25,12 +27,38 @@ B) other=A other_part=/dev/mmcblk0p2 ;;
 *) echo "not booted from a RAUC slot, nothing to confirm"; exit 0 ;;
 esac
 
+# Uptime advances independently of wall-clock corrections. Prefix the two
+# fractional digits with 1 to avoid interpreting 08 or 09 as octal.
+uptime_cs() {
+	read -r up _ < /proc/uptime || exit 1
+	now=$(( ${up%.*} * 100 + 1${up#*.} - 100 ))
+}
+
+# Zero requests one full check. Stranded slots keep polling after the verdict.
+limit() {
+	uptime_cs
+	remaining=$((deadline - now))
+	cap=$(($1 * 100))
+	if [ -n "$stay" ] || [ "$TIMEOUT" -eq 0 ] || [ "$remaining" -gt "$cap" ]; then
+		remaining=$cap
+	fi
+	[ "$remaining" -gt 0 ] || return 1
+	printf '%d.%02d' "$((remaining / 100))" "$((remaining % 100))"
+}
+
+# Bound the whole process group and never pass partial output to a check.
+probe() {
+	duration=$(limit 5) || return 1
+	output=$(timeout --signal=KILL "$duration" "$@") || return 1
+	printf '%s' "$output"
+}
+
 # True when PipeWire exposes the TagTagTag WM8960 card itself: a real ALSA sink
 # for "sinks", a non-monitor capture source for "sources". Device-core opens ALSA
 # lazily, so this is what proves the audio hardware; a null sink never matches.
 audio_card() {
-	audio_devices=$(runuser -u nab-audio -- env XDG_RUNTIME_DIR=/run/user/1004 LC_ALL=C \
-		timeout --signal=KILL 5s pactl list "$1" 2>/dev/null) || return 1
+	audio_devices=$(probe runuser -u nab-audio -- env XDG_RUNTIME_DIR=/run/user/1004 LC_ALL=C \
+		pactl list "$1" 2>/dev/null) || return 1
 	printf '%s\n' "$audio_devices" | awk '
 		/^(Sink|Source) #/ { if (card && !monitor) found = 1; card = 0; monitor = 0 }
 		/alsa\.card_name = "tagtagtag-sound"/ { card = 1 }
@@ -42,20 +70,20 @@ audio_card() {
 # partition and every persistent path (and the machine id) bound from it.
 persistent() {
 	case $slot in A) root_part=2 ;; B) root_part=3 ;; esac
-	[ "$(findmnt -n -o SOURCE,FSTYPE --mountpoint /)" = "/dev/mmcblk0p$root_part ext4" ] ||
+	[ "$(probe findmnt -n -o SOURCE,FSTYPE --mountpoint /)" = "/dev/mmcblk0p$root_part ext4" ] ||
 		{ reason="root is not the booted A/B slot"; return 1; }
 	for readonly in / /etc; do
-		case ,$(findmnt -n -o OPTIONS --mountpoint "$readonly"), in
+		case ,$(probe findmnt -n -o OPTIONS --mountpoint "$readonly"), in
 			*,ro,*) ;;
 			*) reason="$readonly is not read-only"; return 1 ;;
 		esac
 	done
-	[ "$(findmnt -n -o SOURCE,FSTYPE --mountpoint /data)" = "$DATA ext4" ] && [ ! -e /data/.volatile ] ||
+	[ "$(probe findmnt -n -o SOURCE,FSTYPE --mountpoint /data)" = "$DATA ext4" ] && [ ! -e /data/.volatile ] ||
 		{ reason="/data is not the persistent data partition"; return 1; }
 	for path in /etc/machine-id $PERSIST; do
 		store=/system$path
 		[ "$path" = /etc/machine-id ] && store=/system/machine-id
-		[ "$(findmnt -n -o SOURCE --mountpoint "$path")" = "$DATA[$store]" ] ||
+		[ "$(probe findmnt -n -o SOURCE --mountpoint "$path")" = "${DATA}[$store]" ] ||
 			{ reason="$path is not bound from /data$store"; return 1; }
 	done
 }
@@ -63,15 +91,15 @@ persistent() {
 healthy() {
 	persistent || return 1
 	for unit in device-core.service nab-hardware.service nabos.service; do
-		systemctl is-active --quiet "$unit" || { reason="$unit is not active"; return 1; }
+		probe systemctl is-active --quiet "$unit" || { reason="$unit is not active"; return 1; }
 	done
-	[ "$(busctl --system --timeout=5 get-property io.github.guilhem.DeviceCore1 \
+	[ "$(probe busctl --system --timeout=5 get-property io.github.guilhem.DeviceCore1 \
 		/io/github/guilhem/DeviceCore1 io.github.guilhem.DeviceCore1.Manager Ready 2>/dev/null)" = "b true" ] ||
 		{ reason="device-core D-Bus is not ready"; return 1; }
-	[ "$(busctl --system --timeout=5 get-property io.github.guilhem.NabHardware1 \
+	[ "$(probe busctl --system --timeout=5 get-property io.github.guilhem.NabHardware1 \
 		/io/github/guilhem/NabHardware1 io.github.guilhem.NabHardware1 Ready 2>/dev/null)" = "b true" ] ||
 		{ reason="nab-hardware D-Bus is not ready"; return 1; }
-	curl -fsS --max-time 5 -o /dev/null http://127.0.0.1/healthz ||
+	probe curl -fsS --max-time 5 -o /dev/null http://127.0.0.1/healthz ||
 		{ reason="nabos /healthz is not ready"; return 1; }
 	audio_card sinks || { reason="no tagtagtag-sound playback sink in PipeWire"; return 1; }
 	audio_card sources || { reason="no tagtagtag-sound capture source in PipeWire"; return 1; }
@@ -88,29 +116,43 @@ log_verdict() {
 	timeout 2 nabos-boot-log linux "$1" || :
 }
 
-waited=0
+uptime_cs
+deadline=$((now + TIMEOUT * 100))
 stay=
-until healthy; do
-	if [ "$waited" -ge "$TIMEOUT" ] && [ -z "$stay" ]; then
-		echo "slot $slot unhealthy after ${TIMEOUT}s: $reason"
-		log_verdict unhealthy
-		own=$(left "$slot")
-		# An empty slot (initial B) is no fallback even if it has attempts.
-		if [ "$(blkid -p -s TYPE -o value "$other_part" 2> /dev/null)" = ext4 ]; then
-			fallback=$(left "$other")
-		else
-			fallback=0
+while :; do
+	if healthy; then
+		uptime_cs
+		if [ -n "$stay" ] || [ "$TIMEOUT" -eq 0 ] || [ "$now" -lt "$deadline" ]; then
+			break
 		fi
-		if [ "${own:-0}" -gt 0 ] || [ "${fallback:-0}" -gt 0 ]; then
-			echo "rebooting: slot $slot has $own attempts left, slot $other $fallback"
-			exec systemctl reboot
-		fi
-		echo "no slot has attempts left: staying up unconfirmed"
-		mark stranded
-		stay=1
+		reason="health deadline expired"
 	fi
+	if [ -n "$stay" ]; then
+		sleep "$INTERVAL"
+		continue
+	fi
+	if [ "$TIMEOUT" -gt 0 ] && delay=$(limit "$INTERVAL"); then
+		sleep "$delay"
+		uptime_cs
+		[ "$now" -ge "$deadline" ] || continue
+	fi
+	echo "slot $slot unhealthy after ${TIMEOUT}s: $reason"
+	log_verdict unhealthy
+	own=$(left "$slot")
+	# An empty slot (initial B) is no fallback even if it has attempts.
+	if [ "$(blkid -p -s TYPE -o value "$other_part" 2> /dev/null)" = ext4 ]; then
+		fallback=$(left "$other")
+	else
+		fallback=0
+	fi
+	if [ "${own:-0}" -gt 0 ] || [ "${fallback:-0}" -gt 0 ]; then
+		echo "rebooting: slot $slot has $own attempts left, slot $other $fallback"
+		exec systemctl reboot
+	fi
+	echo "no slot has attempts left: staying up unconfirmed"
+	mark stranded
+	stay=1
 	sleep "$INTERVAL"
-	waited=$((waited + INTERVAL))
 done
 echo "slot $slot healthy, marking it good"
 rauc status mark-good || {

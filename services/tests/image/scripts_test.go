@@ -317,6 +317,7 @@ type healthCase struct {
 	mounts              map[string]string
 	raucFails           bool // mark-good fails
 	stuck               bool // never healthy: stop the check after a few seconds
+	httpStalls          bool
 }
 
 // mounts returns findmnt answers for a persistent NixOS boot; "" removes an entry.
@@ -365,6 +366,13 @@ func checkHealth(t *testing.T, c healthCase) (string, []string, string) {
 	write(t, filepath.Join(tmp, "sources"), c.sources)
 	pactl := `[ "$XDG_RUNTIME_DIR $LC_ALL $1" = "/run/user/1004 C list" ] && cat ` + tmp + "/$2"
 	healthTimeout := "2"
+	if c.healthyAfter == 1 {
+		healthTimeout = "5"
+	}
+	curl := fmt.Sprintf("n=$(($(cat %s) + 1)); echo $n > %s; [ $n -gt %d ]", counter, counter, c.healthyAfter)
+	if c.httpStalls {
+		curl = "exec sleep 10"
+	}
 	if c.audioStalls {
 		pactl += `; [ "$2" != sources ] || exec sleep 60`
 		healthTimeout = "0" // Exercise one real five-second probe before the reboot decision.
@@ -386,7 +394,7 @@ esac`, c.deviceInactive, c.hardwareInactive, c.appInactive),
 "--system --timeout=5 get-property io.github.guilhem.NabHardware1 /io/github/guilhem/NabHardware1 io.github.guilhem.NabHardware1 Ready") echo 'b %t' ;;
 *) exit 1 ;;
 esac`, !c.deviceUnready, !c.hardwareUnready),
-		"curl": fmt.Sprintf("n=$(($(cat %s) + 1)); echo $n > %s; [ $n -gt %d ]", counter, counter, c.healthyAfter),
+		"curl": curl,
 		// runuser -u nab-audio -- COMMAND
 		"runuser": `[ "$1 $2 $3" = "-u nab-audio --" ] || exit 1; shift 3; exec "$@"`,
 		"pactl":   pactl,
@@ -523,6 +531,22 @@ func TestHealth(t *testing.T) {
 	check("monitor is not a microphone", func(t *testing.T) {
 		_, calls, _ := checkHealth(t, healthCase{sources: nullMonitor + wm8960Monitor})
 		confirmed(t, calls, false)
+	})
+	check("slow probe counts against deadline and cannot confirm", func(t *testing.T) {
+		start := time.Now()
+		out, calls, marker := checkHealth(t, healthCase{httpStalls: true})
+		if time.Since(start) > 4*time.Second || !slices.ContainsFunc(calls, func(s string) bool { return strings.HasPrefix(s, "curl ") }) || !strings.Contains(out, "unhealthy after 2s") || marker != "" {
+			t.Fatalf("slow probe verdict %q: %s", marker, out)
+		}
+		confirmed(t, calls, false)
+		rebooted(t, calls, true)
+	})
+	check("transient recovery uses remaining deadline", func(t *testing.T) {
+		_, calls, marker := checkHealth(t, healthCase{healthyAfter: 1})
+		confirmed(t, calls, true)
+		if marker != "good A\n" {
+			t.Fatalf("marker %q", marker)
+		}
 	})
 	check("timed out audio probe cannot confirm a slot from partial output", func(t *testing.T) {
 		out, calls, marker := checkHealth(t, healthCase{audioStalls: true})
